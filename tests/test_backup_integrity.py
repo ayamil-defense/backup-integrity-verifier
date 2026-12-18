@@ -1,0 +1,136 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import backup_integrity as app
+
+
+class BackupIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.root = self.base / "backup"
+        self.root.mkdir()
+        self.manifest = self.base / "baseline.json"
+
+    def run_cli(self, *arguments):
+        return subprocess.run([sys.executable, str(Path(app.__file__).resolve()), *map(str, arguments)],
+                              capture_output=True, text=True, check=False)
+
+    def create(self):
+        p = self.run_cli("create", self.root)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.manifest.write_text(p.stdout, encoding="ascii")
+        return p
+
+    def verify(self):
+        result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        return result.returncode, json.loads(result.stdout)
+
+    def test_deterministic_digest_and_match(self):
+        (self.root / "data.txt").write_bytes(b"abc")
+        (self.root / "empty").mkdir()
+        first = self.create()
+        self.assertEqual(first.stdout, self.create().stdout)
+        rows = json.loads(first.stdout)["entries"]
+        self.assertEqual(rows["data.txt"]["sha256"], hashlib.sha256(b"abc").hexdigest())
+        self.assertEqual(rows["empty"], {"kind": "directory"})
+        code, result = self.verify()
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "match")
+
+    def test_all_four_diff_categories(self):
+        for name in ("gone", "modified", "replace"):
+            (self.root / name).write_bytes(b"old")
+        self.create()
+        (self.root / "gone").unlink()
+        (self.root / "modified").write_bytes(b"new")
+        (self.root / "replace").unlink()
+        (self.root / "replace").mkdir()
+        (self.root / "new").touch()
+        code, result = self.verify()
+        self.assertEqual(code, 1)
+        self.assertEqual(result["changes"], {"missing": ["gone"], "changed": ["modified"],
+                                            "type_changed": ["replace"], "unexpected": ["new"]})
+
+    def test_traversal_and_invalid_manifest(self):
+        for data in ('{"schema":"ayamil.backup-integrity/v1","entries":{"../escape":{"kind":"directory"}}}',
+                     '{"schema":"ayamil.backup-integrity/v1","entries":{},"entries":{}}',
+                     '{bad json'):
+            with self.subTest(data=data):
+                self.manifest.write_text(data, encoding="ascii")
+                self.assertEqual(self.verify()[0], 2)
+
+    def test_entry_and_byte_bounds(self):
+        (self.root / "big").write_bytes(b"12345")
+        (self.root / "a").touch()
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            app.snapshot(self.root, max_bytes=1)
+        with self.assertRaisesRegex(ValueError, "count limit"):
+            app.snapshot(self.root, max_entries=1)
+
+    def test_inside_tree_manifest_is_rejected(self):
+        p = self.create()
+        self.manifest = self.root / "baseline.json"
+        self.manifest.write_text(p.stdout, encoding="ascii")
+        self.assertEqual(self.verify()[0], 2)
+
+    def test_symlink_is_rejected_if_supported(self):
+        target = self.base / "outside"
+        target.touch()
+        try:
+            (self.root / "link").symlink_to(target)
+        except (NotImplementedError, OSError):
+            self.skipTest("symlink creation unavailable")
+        self.assertEqual(self.run_cli("create", self.root).returncode, 2)
+
+    def test_hardlink_is_rejected_if_supported(self):
+        source = self.base / "outside"
+        source.touch()
+        try:
+            (self.root / "alias").hardlink_to(source)
+        except (NotImplementedError, OSError):
+            self.skipTest("hardlink creation unavailable")
+        self.assertEqual(self.run_cli("create", self.root).returncode, 2)
+
+    def test_duplicate_portable_names_rejected(self):
+        self.manifest.write_text(json.dumps({"schema": app.SCHEMA, "entries": {
+            "Report": {"kind": "directory"}, "report": {"kind": "directory"}}
+        }), encoding="ascii")
+        self.assertEqual(self.verify()[0], 2)
+
+    def test_manifest_missing_parent_is_incomplete(self):
+        self.manifest.write_text(json.dumps({"schema": app.SCHEMA,
+            "entries": {"folder/empty": {"kind": "directory"}}}), encoding="ascii")
+        self.assertEqual(self.verify()[0], 2)
+
+    def test_nonportable_names_rejected(self):
+        for path in ("/root", "dir/NUL.txt", "COM¹.log", "ends.", "dot/../escape"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                app.portable(path)
+
+    def test_linked_ancestor_rejected_if_supported(self):
+        alias = self.base / "alias"
+        real = self.base / "real"
+        real.mkdir()
+        (real / "sub").mkdir()
+        try:
+            alias.symlink_to(real, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("directory symlink creation unavailable")
+        self.assertEqual(self.run_cli("create", alias / "sub").returncode, 2)
+
+    def test_boolean_size_rejected(self):
+        self.manifest.write_text(json.dumps({"schema": app.SCHEMA, "entries": {
+            "file": {"kind": "file", "size": True, "sha256": "a" * 64}
+        }}), encoding="ascii")
+        self.assertEqual(self.verify()[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

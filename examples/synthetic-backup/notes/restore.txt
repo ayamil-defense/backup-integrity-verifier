@@ -1,0 +1,2 @@
+Synthetic training file for a local backup integrity check.
+No production records, credentials, or customer data.

@@ -1,0 +1,220 @@
+"""Read-only backup manifest and restore verification utility."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import unicodedata
+
+SCHEMA = "ayamil.backup-integrity/v1"
+MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
+CHUNK = 1 << 20
+RESERVED = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", re.I)
+INVALID = set(chr(92) + ':<>|?*"')
+
+
+def portable(path):
+    if not isinstance(path, str) or len(path) > 2048:
+        raise ValueError("invalid path")
+    parts = path.split("/")
+    if len(parts) > MAX_DEPTH or any(
+        not p or p in (".", "..") or p[-1] in " ."
+        or RESERVED.fullmatch(p.split(".")[0].rstrip())
+        or any(c in INVALID or unicodedata.category(c) in ("Cc", "Cs", "Cf") for c in p)
+        for p in parts
+    ):
+        raise ValueError("invalid or nonportable path")
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+def linked(info):
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def ordinary(path):
+    path = path.absolute()
+    if ".." in path.parts:
+        raise ValueError("parent path components are not supported")
+    for entry in reversed([path, *path.parents]):
+        if linked(entry.lstat()):
+            raise ValueError("linked path")
+    return path
+
+
+def fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_regular(path, cap, digest=True):
+    before = path.lstat()
+    if linked(before) or not stat.S_ISREG(before.st_mode) or before.st_nlink > 1:
+        raise ValueError("linked or nonregular input")
+    if before.st_size > cap:
+        raise ValueError("byte limit exceeded")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    total, data = 0, hashlib.sha256() if digest else bytearray()
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        fs = os.fstat(stream.fileno())
+        # Windows can report different creation/change times via a path and a handle.
+        same_open_file = fingerprint(fs)[:4] == fingerprint(before)[:4] if os.name == "nt" else fingerprint(fs) == fingerprint(before)
+        if not stat.S_ISREG(fs.st_mode) or not same_open_file:
+            raise ValueError("input changed before reading")
+        while block := stream.read(min(CHUNK, cap - total + 1)):
+            total += len(block)
+            if total > cap:
+                raise ValueError("byte limit exceeded")
+            (data.update if digest else data.extend)(block)
+        if total != before.st_size or fingerprint(os.fstat(stream.fileno())) != fingerprint(fs) or fingerprint(path.lstat()) != fingerprint(before):
+            raise ValueError("input changed while reading")
+    return total, data.hexdigest() if digest else bytes(data)
+
+
+def snapshot(root, *, max_entries=MAX_ENTRIES, max_bytes=MAX_BYTES):
+    root = ordinary(root)
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise ValueError("root must be a directory")
+    rows, keys, stack = {}, set(), [(root, "", root_info)]
+    total = 0
+    while stack:
+        folder, prefix, original = stack.pop()
+        before = ordinary(folder).lstat()
+        if not stat.S_ISDIR(before.st_mode) or fingerprint(before) != fingerprint(original):
+            raise ValueError("directory changed during inventory")
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if len(rows) >= max_entries:
+                    raise ValueError("entry count limit exceeded")
+                path = prefix + entry.name
+                key = portable(path)
+                if key in keys:
+                    raise ValueError("paths collide under portable case or Unicode normalization")
+                keys.add(key)
+                info = (folder / entry.name).lstat()
+                if linked(info) or info.st_dev != root_info.st_dev:
+                    raise ValueError("linked path or foreign filesystem")
+                local = folder / entry.name
+                if stat.S_ISDIR(info.st_mode):
+                    rows[path] = {"kind": "directory"}
+                    stack.append((local, path + "/", info))
+                elif stat.S_ISREG(info.st_mode):
+                    size, sha = read_regular(ordinary(local), max_bytes - total)
+                    total += size
+                    rows[path] = {"kind": "file", "size": size, "sha256": sha}
+                else:
+                    raise ValueError("special file is not supported")
+        if fingerprint(folder.lstat()) != fingerprint(before):
+            raise ValueError("directory changed during inventory")
+    return rows
+
+
+def unique(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate manifest key")
+        out[key] = value
+    return out
+
+
+def load_manifest(path):
+    _, data = read_regular(ordinary(path), MAX_MANIFEST, digest=False)
+    try:
+        manifest = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("manifest must be valid UTF-8 JSON") from None
+    if not isinstance(manifest, dict) or set(manifest) != {"schema", "entries"} or manifest["schema"] != SCHEMA:
+        raise ValueError("unsupported manifest schema")
+    rows = manifest["entries"]
+    if not isinstance(rows, dict) or len(rows) > MAX_ENTRIES:
+        raise ValueError("invalid manifest entry count")
+    seen, total = set(), 0
+    for path, row in rows.items():
+        key = portable(path)
+        if key in seen:
+            raise ValueError("colliding manifest paths")
+        seen.add(key)
+        parent = path.rpartition("/")[0]
+        if parent and rows.get(parent) != {"kind": "directory"}:
+            raise ValueError("manifest missing parent directory")
+        if row == {"kind": "directory"}:
+            continue
+        if (
+            not isinstance(row, dict) or set(row) != {"kind", "size", "sha256"}
+            or row["kind"] != "file" or type(row["size"]) is not int or row["size"] < 0
+            or not isinstance(row["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
+        ):
+            raise ValueError("invalid manifest file entry")
+        total += row["size"]
+        if total > MAX_BYTES:
+            raise ValueError("manifest byte limit exceeded")
+    return rows
+
+
+def compare(expected, actual):
+    buckets = {key: [] for key in ("missing", "unexpected", "changed", "type_changed")}
+    for path in sorted(expected.keys() | actual.keys()):
+        if path not in actual:
+            buckets["missing"].append(path)
+        elif path not in expected:
+            buckets["unexpected"].append(path)
+        elif actual[path]["kind"] != expected[path]["kind"]:
+            buckets["type_changed"].append(path)
+        elif actual[path] != expected[path]:
+            buckets["changed"].append(path)
+    return buckets
+
+
+def emit(doc):
+    print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("create", help="write an inventory to stdout").add_argument("root", type=Path)
+    verify = sub.add_parser("verify", help="compare a tree with a trusted manifest")
+    verify.add_argument("root", type=Path)
+    verify.add_argument("manifest", type=Path)
+    verify.add_argument("--format", choices=("json", "text"), default="text")
+    args = ap.parse_args(argv)
+    try:
+        root = ordinary(args.root)
+        if args.command == "create":
+            payload = json.dumps({"schema": SCHEMA, "entries": snapshot(root)}, sort_keys=True, indent=2, ensure_ascii=True)
+            if len(payload) + 1 > MAX_MANIFEST:
+                raise ValueError("serialized manifest exceeds byte limit")
+            print(payload)
+            return 0
+        baseline = ordinary(args.manifest)
+        if baseline.resolve().is_relative_to(root.resolve()):
+            raise ValueError("keep the manifest outside the backup tree")
+        before, after = load_manifest(baseline), snapshot(root)
+        changes = compare(before, after)
+        counts = {key: len(value) for key, value in changes.items()}
+        clean = not any(counts.values())
+        if args.format == "json":
+            emit({"status": "match" if clean else "different", "counts": counts, "changes": changes,
+                  "expected_entries": len(before), "actual_entries": len(after)})
+        else:
+            print("MATCH" if clean else "DIFFERENT")
+            for key, paths in changes.items():
+                for path in paths:
+                    print(f"{key}: {ascii(path)}")
+        return 0 if clean else 1
+    except (OSError, ValueError, RecursionError) as err:
+        reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)
+        if getattr(args, "format", "") == "json":
+            emit({"status": "incomplete", "reason": reason})
+        else:
+            print(f"backup-integrity: incomplete: {ascii(reason)}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,44 @@
+# Operating guide
+
+## Choose the right baseline
+
+Make the manifest from a known-good, complete copy in a quiet directory. Do not use a suspected damaged directory to build the baseline just before verifying it. Write the manifest outside the directory it describes so it cannot count as either an input file or an unexpected file.
+
+Store the manifest separately from the backup. SHA-256 detects mismatches against a trusted baseline; it does not authenticate who wrote the baseline or prove that a file was safe to begin with. If an attacker can replace both the files and the manifest, compare against a protected copy, such as a separately controlled immutable snapshot.
+
+## Verify a restore
+
+1. Restore to a new directory rather than overwriting the only copy.
+2. Wait for the restore and any sync jobs to finish.
+3. Compare the restored directory against the known-good manifest.
+4. Inspect the reported missing, added and changed paths. Recover missing or mismatched content from another trusted source, then verify again. The tool never repairs or deletes files.
+5. Open important files and exercise an application-level restore. Byte equality is not a functional recovery test.
+
+## What a clean result means
+
+A clean result means the eligible regular files matched the manifest at check time. It does not validate filesystem ACLs, ownership, timestamps, storage health, application consistency or retention compliance. Do not use the utility on a directory that an untrusted process can mutate during the scan. Check only trees you own or have explicit permission to examine. Treat reports as internal: path names can reveal sensitive project information even when file contents are never printed.
+
+## Separate a difference from an incomplete check
+
+A content difference is evidence to investigate, not necessarily corruption: a restore process may intentionally add a report or regenerate metadata. An unreadable file, invalid manifest or rejected path is not a clean result. Fix access or stop the writer and rerun; don't silence a failure by refreshing the trusted baseline.
+
+## Commands and output
+
+From the repository root, use Python 3.11 or newer. There is no install step or dependency download beyond obtaining the source.
+
+```sh
+python3 backup_integrity.py create examples/synthetic-backup > baseline.json
+python3 backup_integrity.py verify examples/synthetic-backup baseline.json --format json
+python3 -m unittest discover -s tests -v
+```
+
+```powershell
+py -3 .\backup_integrity.py create .\examples\synthetic-backup | Out-File -Encoding ascii baseline.json
+if ($LASTEXITCODE -ne 0) { throw 'Manifest creation failed' }
+py -3 .\backup_integrity.py verify .\examples\synthetic-backup baseline.json --format json
+py -3 -m unittest discover -s tests -v
+```
+
+`verify` defaults to text and accepts `--format json`. Exit **0** means manifest created or restore matched; **1** means a completed comparison found differences; **2** means failed arguments or incomplete verification. Complete JSON reports provide sorted relative paths under `missing`, `unexpected`, `changed`, and `type_changed`. Keep the trusted manifest and any generated reports outside the backup tree. Use a fresh filename when writing a baseline so a failed scan cannot truncate the last good copy.
+
+The initial implementation supports 100,000 entries, 16 GiB of eligible file content, 64 MiB of manifest input and 64 path components. Symlinks, hard links, Windows reparse points and special files are not supported.
