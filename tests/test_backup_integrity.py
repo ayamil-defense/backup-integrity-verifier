@@ -1,10 +1,12 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import backup_integrity as app
 
@@ -31,6 +33,100 @@ class BackupIntegrity(unittest.TestCase):
     def verify(self):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
+
+    def test_file_output_is_silent_and_matches_stdout(self):
+        (self.root / "café.txt").write_bytes(b"test")
+        expected = self.run_cli("create", self.root)
+        self.assertEqual(expected.returncode, 0, expected.stderr)
+        result = self.run_cli("create", self.root, "-o", self.manifest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.manifest.read_bytes(), expected.stdout.encode("ascii"))
+        self.assertEqual(self.verify()[0], 0)
+
+    def test_no_overwrite_then_explicit_replace(self):
+        self.manifest.write_bytes(b"previous baseline")
+        result = self.run_cli("create", self.root, "-o", self.manifest)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("output exists", result.stderr)
+        self.assertEqual(self.manifest.read_bytes(), b"previous baseline")
+        result = self.run_cli("create", self.root, "-o", self.manifest, "--replace")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.verify()[0], 0)
+        self.assertFalse(list(self.base.glob(".backup-integrity-*.tmp")))
+
+    def test_failed_inventory_preserves_baseline(self):
+        original = self.create().stdout
+        result = self.run_cli("create", self.root / "missing", "-o", self.manifest, "--replace")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.manifest.read_text(encoding="ascii"), original)
+        self.assertFalse(list(self.base.glob(".backup-integrity-*.tmp")))
+
+    def test_output_inside_tree_and_missing_parent(self):
+        folder = self.root / "nested"
+        folder.mkdir()
+        for target in (folder / "nested.json", self.base / "absent" / "baseline.json", self.root):
+            with self.subTest(target=target):
+                result = self.run_cli("create", self.root, "-o", target)
+                self.assertEqual(result.returncode, 2)
+        self.assertFalse((folder / "nested.json").exists())
+        self.assertFalse((self.base / "absent").exists())
+
+    def test_existing_directory_and_replace_without_output(self):
+        self.manifest.mkdir()
+        (self.manifest / "keep").touch()
+        self.assertEqual(self.run_cli("create", self.root, "-o", self.manifest, "--replace").returncode, 2)
+        self.assertTrue((self.manifest / "keep").is_file())
+        self.assertEqual(self.run_cli("create", self.root, "--replace").returncode, 2)
+
+    def test_output_symlinks_never_written(self):
+        missing = self.base / "missing-target"
+        try:
+            self.manifest.symlink_to(missing)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        for populated in (False, True):
+            if populated:
+                missing.write_bytes(b"keep")
+            self.assertEqual(self.run_cli("create", self.root, "-o", self.manifest, "--replace").returncode, 2)
+            self.assertTrue(self.manifest.is_symlink())
+            self.assertEqual(missing.exists(), populated)
+            if populated:
+                self.assertEqual(missing.read_bytes(), b"keep")
+
+    def test_output_hardlink_never_replaced(self):
+        target = self.base / "target"
+        target.write_bytes(b"keep")
+        try:
+            os.link(target, self.manifest)
+        except (OSError, NotImplementedError):
+            self.skipTest("hard-link creation unavailable")
+        self.assertEqual(self.run_cli("create", self.root, "-o", self.manifest, "--replace").returncode, 2)
+        self.assertTrue(target.samefile(self.manifest))
+        self.assertEqual(self.manifest.read_bytes(), b"keep")
+
+    def test_fsync_failure_preserves_existing_file(self):
+        self.manifest.write_bytes(b"old")
+        with patch.object(app.os, "fsync", side_effect=OSError):
+            with self.assertRaises(OSError):
+                app.write_manifest(self.root, self.manifest, b"new", replace=True)
+        self.assertEqual(self.manifest.read_bytes(), b"old")
+        self.assertFalse(list(self.base.glob(".backup-integrity-*.tmp")))
+
+    def test_no_clobber_race_preserves_other_writer(self):
+        def first_writer_wins(_temp, final):
+            final.write_bytes(b"other writer")
+            raise FileExistsError
+        with patch.object(app.os, "link", side_effect=first_writer_wins):
+            with self.assertRaisesRegex(ValueError, "output exists"):
+                app.write_manifest(self.root, self.manifest, b"new")
+        self.assertEqual(self.manifest.read_bytes(), b"other writer")
+        self.assertFalse(list(self.base.glob(".backup-integrity-*.tmp")))
+
+    def test_version(self):
+        result = self.run_cli("--version")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "0.2.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

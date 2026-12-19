@@ -6,6 +6,15 @@ Make the manifest from a known-good, complete copy in a quiet directory. Do not 
 
 Store the manifest separately from the backup. SHA-256 detects mismatches against a trusted baseline; it does not authenticate who wrote the baseline or prove that a file was safe to begin with. If an attacker can replace both the files and the manifest, compare against a protected copy, such as a separately controlled immutable snapshot.
 
+## Write a manifest without risking the previous one
+
+1. Choose an existing directory outside the backup tree. Prefer a local filesystem that supports hard links, such as NTFS.
+2. Run `create ROOT --output NEW.json`. The program writes a temporary file beside the destination and publishes a complete manifest without overwriting anything. Check exit code **0** before using the file.
+3. Confirm a verification run can read the manifest before marking it as trusted. Keep the previous manifest for comparison.
+4. If an operator explicitly intends to replace an existing baseline, use `--replace` only after collecting and validating the new source. A failed scan or temporary write does not replace the baseline. Do not use this option merely to work around missing hard-link support.
+
+Use a directory you control. The publication step does not guarantee durability after power loss, and access checks do not make a directory safe from untrusted concurrent writers. If cleanup of a temporary output fails, inspect the output directory and remove the leftover file only after confirming the job has ended.
+
 ## Verify a restore
 
 1. Restore to a new directory rather than overwriting the only copy.
@@ -27,18 +36,18 @@ A content difference is evidence to investigate, not necessarily corruption: a r
 From the repository root, use Python 3.11 or newer. There is no install step or dependency download beyond obtaining the source.
 
 ```sh
-python3 backup_integrity.py create examples/synthetic-backup > baseline.json
+python3 backup_integrity.py create examples/synthetic-backup --output baseline.json
 python3 backup_integrity.py verify examples/synthetic-backup baseline.json --format json
 python3 -m unittest discover -s tests -v
 ```
 
 ```powershell
-py -3 .\backup_integrity.py create .\examples\synthetic-backup | Out-File -Encoding ascii baseline.json
+py -3 .\backup_integrity.py create .\examples\synthetic-backup --output baseline.json
 if ($LASTEXITCODE -ne 0) { throw 'Manifest creation failed' }
 py -3 .\backup_integrity.py verify .\examples\synthetic-backup baseline.json --format json
 py -3 -m unittest discover -s tests -v
 ```
 
-`verify` defaults to text and accepts `--format json`. Exit **0** means manifest created or restore matched; **1** means a completed comparison found differences; **2** means failed arguments or incomplete verification. Complete JSON reports provide sorted relative paths under `missing`, `unexpected`, `changed`, and `type_changed`. Keep the trusted manifest and any generated reports outside the backup tree. Use a fresh filename when writing a baseline so a failed scan cannot truncate the last good copy.
+`verify` defaults to text and accepts `--format json`. Exit **0** means manifest created or restore matched; **1** means a completed comparison found differences; **2** means failed arguments or incomplete verification. Complete JSON reports provide sorted relative paths under `missing`, `unexpected`, `changed`, and `type_changed`. Keep the trusted manifest and any generated reports outside the backup tree. The stdout mode stays available for integrations, but shell redirection can truncate an existing path before the verifier starts.
 
-The initial implementation supports 100,000 entries, 16 GiB of eligible file content, 64 MiB of manifest input and 64 path components. Symlinks, hard links, Windows reparse points and special files are not supported.
+The verifier supports 100,000 entries, 16 GiB of eligible file content, 64 MiB of manifest input and 64 path components. Symlinks, hard links, Windows reparse points and special files are not supported.

@@ -4,9 +4,9 @@
 
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-0552DF)
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
-![Operation](https://img.shields.io/badge/operation-local%20%26%20read--only-0F3CB0)
+![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Reports and exit codes](#reports-and-exit-codes) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -24,7 +24,7 @@ The verifier inventories regular files and directories, including empty director
 ```sh
 git clone https://github.com/ayamil-defense/backup-integrity-verifier.git
 cd backup-integrity-verifier
-python3 backup_integrity.py create examples/synthetic-backup > baseline.json
+python3 backup_integrity.py create examples/synthetic-backup --output baseline.json
 python3 backup_integrity.py verify examples/synthetic-backup baseline.json
 python3 backup_integrity.py verify examples/synthetic-backup baseline.json --format json
 ```
@@ -34,13 +34,25 @@ python3 backup_integrity.py verify examples/synthetic-backup baseline.json --for
 ```powershell
 git clone https://github.com/ayamil-defense/backup-integrity-verifier.git
 Set-Location backup-integrity-verifier
-py -3 .\backup_integrity.py create .\examples\synthetic-backup | Out-File -Encoding ascii baseline.json
+py -3 .\backup_integrity.py create .\examples\synthetic-backup --output baseline.json
 if ($LASTEXITCODE -ne 0) { throw 'Manifest creation failed' }
 py -3 .\backup_integrity.py verify .\examples\synthetic-backup baseline.json --format json
 $LASTEXITCODE
 ```
 
-On Windows use the explicit encoding shown above. Legacy PowerShell output redirection can produce UTF-16. For production, write to a **new temporary filename** and keep it only if creation succeeds; do not redirect into your only existing trusted manifest. The bundled fixture is synthetic.
+The bundled fixture is synthetic. Substitute the path to a known-good backup, then give `verify` the path to the restored copy. A successful `create --output` is silent; the new file is the result.
+
+## Safe manifest output
+
+| Mode | Existing destination | When to use it |
+|---|---|---|
+| `create ROOT -o NEW.json` | Refuses to overwrite; exit 2. | Default for creating a new trusted baseline. |
+| `create ROOT -o BASELINE.json --replace` | Replaces an ordinary file only after a complete scan and write. | Use only after independently confirming a new baseline is intended. |
+| `create ROOT` | No output path managed by the tool. | Legacy stdout mode for integrations. Never redirect it into your only trusted manifest. |
+
+Direct output writes UTF-8-compatible JSON to a temporary sibling file and publishes it only after the data has been flushed. It works without PowerShell redirection, which can write UTF-16 on some Windows versions. The output directory must already exist and be outside the backup tree. Linked targets and linked output ancestors are rejected.
+
+No-overwrite mode requires a filesystem that supports hard links, such as NTFS and many local Linux filesystems. If it fails, use a new destination on a suitable volume rather than enabling replacement just to bypass the error. Publication does not guarantee survival after power loss, and neither mode is designed for an output directory writable by an untrusted process. The manifest schema is unchanged, and prior v1 manifests remain readable. Run `python3 backup_integrity.py --version` (or `py -3 .\backup_integrity.py --version` on Windows) to check the installed version.
 
 ## Reports and exit codes
 

@@ -1,4 +1,4 @@
-"""Read-only backup manifest and restore verification utility."""
+"""Create trusted manifests and verify backups without modifying the backup tree."""
 import argparse
 import hashlib
 import json
@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 import unicodedata
 
+VERSION = "0.2.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -174,10 +176,62 @@ def emit(doc):
     print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
 
 
+def manifest_destination(root, output, replace):
+    output = output.absolute()
+    if ".." in output.parts:
+        raise ValueError("parent path components are not supported")
+    portable(output.name)
+    parent = ordinary(output.parent)
+    if not parent.is_dir():
+        raise ValueError("output parent must be an existing directory")
+    destination = parent / output.name
+    if destination.is_relative_to(root.resolve()):
+        raise ValueError("keep the manifest outside the backup tree")
+    try:
+        info = destination.lstat()
+    except FileNotFoundError:
+        return destination
+    if linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("output is linked or not an ordinary file")
+    if not replace:
+        raise ValueError("output exists; use --replace to overwrite it")
+    return destination
+
+
+def write_manifest(root, output, data, *, replace=False):
+    destination = manifest_destination(root, output, replace)
+    fd, path = tempfile.mkstemp(prefix=".backup-integrity-", suffix=".tmp", dir=destination.parent)
+    temp = Path(path)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        manifest_destination(root, destination, replace)
+        if replace:
+            os.replace(temp, destination)
+        else:
+            try:
+                os.link(temp, destination)
+            except FileExistsError:
+                raise ValueError("output exists; use --replace to overwrite it") from None
+            except OSError:
+                raise ValueError("cannot publish without overwrite; check link support and output permissions") from None
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            print("backup-integrity: could not remove pending output in output directory", file=sys.stderr)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="command", required=True)
-    sub.add_parser("create", help="write an inventory to stdout").add_argument("root", type=Path)
+    create = sub.add_parser("create", help="write a manifest to stdout or to a file")
+    create.add_argument("root", type=Path)
+    create.add_argument("-o", "--output", type=Path, help="save a manifest outside the backup tree")
+    create.add_argument("--replace", action="store_true", help="allow overwriting an ordinary output file")
     verify = sub.add_parser("verify", help="compare a tree with a trusted manifest")
     verify.add_argument("root", type=Path)
     verify.add_argument("manifest", type=Path)
@@ -186,10 +240,17 @@ def main(argv=None):
     try:
         root = ordinary(args.root)
         if args.command == "create":
+            if args.replace and args.output is None:
+                raise ValueError("--replace requires --output")
+            if args.output is not None:
+                manifest_destination(root, args.output, args.replace)
             payload = json.dumps({"schema": SCHEMA, "entries": snapshot(root)}, sort_keys=True, indent=2, ensure_ascii=True)
             if len(payload) + 1 > MAX_MANIFEST:
                 raise ValueError("serialized manifest exceeds byte limit")
-            print(payload)
+            if args.output is None:
+                print(payload)
+            else:
+                write_manifest(root, args.output, (payload + "\n").encode("ascii"), replace=args.replace)
             return 0
         baseline = ordinary(args.manifest)
         if baseline.resolve().is_relative_to(root.resolve()):
