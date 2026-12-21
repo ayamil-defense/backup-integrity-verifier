@@ -34,6 +34,48 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_summary_only_hides_filenames(self):
+        (self.root / "private.txt").write_text("before")
+        self.create()
+        (self.root / "private.txt").write_text("after")
+        (self.root / "another.txt").touch()
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("verify", self.root, self.manifest, "--format", fmt, "--summary-only")
+                self.assertEqual(p.returncode, 1)
+                self.assertNotIn(".txt", p.stdout + p.stderr)
+                if fmt == "json":
+                    report = json.loads(p.stdout)
+                    self.assertNotIn("changes", report)
+                    self.assertEqual(report["counts"], {"changed": 1, "unexpected": 1,
+                                                         "missing": 0, "type_changed": 0})
+                else:
+                    self.assertIn("changed: 1", p.stdout)
+                    self.assertIn("unexpected: 1", p.stdout)
+        self.assertIn("private.txt", self.run_cli("verify", self.root, self.manifest).stdout)
+
+    def test_manifest_depth_ignores_brackets_and_escaped_strings(self):
+        (self.root / "a[{].txt").touch()
+        self.create()
+        self.assertEqual(self.verify()[0], 0)
+        app.check_json_depth(json.dumps({"schema": 'escaped "[[[{', "entries": {}}).encode())
+
+    def test_deep_manifest_is_rejected_before_json_decoding(self):
+        self.manifest.write_text('{"schema":"' + app.SCHEMA + '","entries":' + "[" * 2000 + "]" * 2000 + "}")
+        code, report = self.verify()
+        self.assertEqual(code, 2)
+        self.assertEqual(report["reason"], "manifest nesting limit exceeded")
+
+    def test_manifest_disallows_nonintegers_and_oversized_integer_tokens(self):
+        for token in ("1e3", "2.0", "NaN", "Infinity", "9" * 5000):
+            with self.subTest(token=token[:8]):
+                self.manifest.write_text(
+                    '{"schema":"' + app.SCHEMA + '","entries":{"a":{"kind":"file","size":'
+                    + token + ',"sha256":"' + "0" * 64 + '"}}}')
+                code, report = self.verify()
+                self.assertEqual(code, 2)
+                self.assertIn("manifest", report["reason"])
+
     def test_file_output_is_silent_and_matches_stdout(self):
         (self.root / "café.txt").write_bytes(b"test")
         expected = self.run_cli("create", self.root)
@@ -126,7 +168,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.2.0")
+        self.assertEqual(result.stdout.strip(), "0.3.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

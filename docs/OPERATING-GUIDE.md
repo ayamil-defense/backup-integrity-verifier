@@ -48,6 +48,8 @@ py -3 .\backup_integrity.py verify .\examples\synthetic-backup baseline.json --f
 py -3 -m unittest discover -s tests -v
 ```
 
-`verify` defaults to text and accepts `--format json`. Exit **0** means manifest created or restore matched; **1** means a completed comparison found differences; **2** means failed arguments or incomplete verification. Complete JSON reports provide sorted relative paths under `missing`, `unexpected`, `changed`, and `type_changed`. Keep the trusted manifest and any generated reports outside the backup tree. The stdout mode stays available for integrations, but shell redirection can truncate an existing path before the verifier starts.
+`verify` defaults to text and accepts `--format json`. Exit **0** means manifest created or restore matched; **1** means a completed comparison found differences; **2** means failed arguments or incomplete verification. Complete JSON reports provide sorted relative paths under `missing`, `unexpected`, `changed`, and `type_changed`. With `--summary-only`, JSON omits `changes` and text lists counts, not file paths. Summary mode does not change comparisons or exit codes. Use the full report internally when diagnosing a difference. Keep the trusted manifest and any generated reports outside the backup tree. The stdout mode stays available for integrations, but shell redirection can truncate an existing path before the verifier starts.
 
 The verifier supports 100,000 entries, 16 GiB of eligible file content, 64 MiB of manifest input and 64 path components. Symlinks, hard links, Windows reparse points and special files are not supported.
+
+Malformed manifests are rejected before scanning the restore. The JSON scanner ignores quoted brackets and rejects more than three levels of nesting before decoding; number tokens must be bounded integers and duplicate keys are not allowed.

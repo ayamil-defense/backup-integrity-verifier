@@ -71,7 +71,17 @@ Text reports begin with `MATCH` or `DIFFERENT`. JSON reports have `status` of `m
 | `changed` | Same path and file kind, with a different byte count or digest. |
 | `type_changed` | A directory became a file, or the reverse. |
 
-Manifests use the UTF-8 JSON schema `ayamil.backup-integrity/v1` with file rows containing `kind`, `size`, and `sha256`, or directory rows containing `kind` alone. Manifest paths are validated as portable relative names and never used to traverse the filesystem.
+Manifests use the UTF-8 JSON schema `ayamil.backup-integrity/v1` with file rows containing `kind`, `size`, and `sha256`, or directory rows containing `kind` alone. The loader checks JSON nesting before decoding (at most three object levels, including the root) and rejects duplicate keys, non-integer number tokens and oversized integer tokens. The v1 format is unchanged. Manifest paths are validated as portable relative names and never used to traverse the filesystem.
+
+## Share totals without filenames
+
+For a status report that omits backup paths, run:
+
+```sh
+python3 backup_integrity.py verify examples/synthetic-backup baseline.json --format json --summary-only
+```
+
+On Windows, use `py -3 .\backup_integrity.py` with the same arguments. Summary mode keeps the same exit codes and compares the same files. It retains category totals and expected/actual entry counts; JSON omits the `changes` field, and text prints counts rather than paths. Remove the flag for a private troubleshooting report. Counts and exit status may still be sensitive; review before sharing.
 
 ## Scope and limits
 

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -124,10 +124,46 @@ def unique(pairs):
     return out
 
 
+def check_json_depth(data):
+    """Bound decoder nesting while ignoring quoted and escaped brackets."""
+    depth, quoted, escaped = 0, False, False
+    for char in data:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == 92:
+                escaped = True
+            elif char == 34:
+                quoted = False
+        elif char == 34:
+            quoted = True
+        elif char in (91, 123):
+            depth += 1
+            if depth > 3:
+                raise ValueError("manifest nesting limit exceeded")
+        elif char in (93, 125):
+            depth -= 1
+            if depth < 0:
+                raise ValueError("manifest must be valid UTF-8 JSON")
+
+
+def manifest_integer(value):
+    if len(value.removeprefix("-")) > len(str(MAX_BYTES)):
+        raise ValueError("manifest integer limit exceeded")
+    return int(value)
+
+
+def invalid_number(_value):
+    raise ValueError("manifest numbers must be integers")
+
+
 def load_manifest(path):
     _, data = read_regular(ordinary(path), MAX_MANIFEST, digest=False)
+    check_json_depth(data)
     try:
-        manifest = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        manifest = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                              parse_int=manifest_integer, parse_float=invalid_number,
+                              parse_constant=invalid_number)
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ValueError("manifest must be valid UTF-8 JSON") from None
     if not isinstance(manifest, dict) or set(manifest) != {"schema", "entries"} or manifest["schema"] != SCHEMA:
@@ -236,6 +272,8 @@ def main(argv=None):
     verify.add_argument("root", type=Path)
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--format", choices=("json", "text"), default="text")
+    verify.add_argument("--summary-only", action="store_true",
+                        help="report totals without listing backup paths")
     args = ap.parse_args(argv)
     try:
         root = ordinary(args.root)
@@ -260,13 +298,22 @@ def main(argv=None):
         counts = {key: len(value) for key, value in changes.items()}
         clean = not any(counts.values())
         if args.format == "json":
-            emit({"status": "match" if clean else "different", "counts": counts, "changes": changes,
-                  "expected_entries": len(before), "actual_entries": len(after)})
+            report = {"status": "match" if clean else "different", "counts": counts,
+                      "expected_entries": len(before), "actual_entries": len(after)}
+            if not args.summary_only:
+                report["changes"] = changes
+            emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
-            for key, paths in changes.items():
-                for path in paths:
-                    print(f"{key}: {ascii(path)}")
+            if args.summary_only:
+                print(f"expected_entries: {len(before)}")
+                print(f"actual_entries: {len(after)}")
+                for key, count in counts.items():
+                    print(f"{key}: {count}")
+            else:
+                for key, paths in changes.items():
+                    for path in paths:
+                        print(f"{key}: {ascii(path)}")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)

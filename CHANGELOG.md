@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 · 2026-12-21
+
+- Add counts-only verification with `--summary-only` in text and JSON while preserving default output and exit codes.
+- Reject excessive JSON nesting before decoding, and reject non-integer or oversized number tokens.
+- Keep v1 manifests compatible and add regression coverage for malformed input and path-free reports.
+
 ## 0.2.0 · 2026-12-19
 
 - Add direct file output via `create --output`, with no overwrite by default and explicit `--replace`.
