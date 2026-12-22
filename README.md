@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -82,6 +82,22 @@ python3 backup_integrity.py verify examples/synthetic-backup baseline.json --for
 ```
 
 On Windows, use `py -3 .\backup_integrity.py` with the same arguments. Summary mode keeps the same exit codes and compares the same files. It retains category totals and expected/actual entry counts; JSON omits the `changes` field, and text prints counts rather than paths. Remove the flag for a private troubleshooting report. Counts and exit status may still be sensitive; review before sharing.
+
+## Compare saved manifests
+
+To inspect historical inventory drift when neither original backup is mounted, compare two previously created manifests with the same validated v1 schema:
+
+```sh
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --summary-only
+```
+
+```powershell
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --format json --summary-only
+$LASTEXITCODE
+```
+
+The first manifest is the reference; the second is the candidate. The same four diff categories, report formats and exit codes apply. Both inputs are read-only and schema/path validated. Invalid or unavailable input gives exit 2, never a partial match. The command compares recorded metadata, not actual current files. A match does not prove either backup still exists or has integrity; use `verify` against the actual restore before trusting it.
 
 ## Scope and limits
 

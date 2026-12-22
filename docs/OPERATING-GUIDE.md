@@ -53,3 +53,8 @@ py -3 -m unittest discover -s tests -v
 The verifier supports 100,000 entries, 16 GiB of eligible file content, 64 MiB of manifest input and 64 path components. Symlinks, hard links, Windows reparse points and special files are not supported.
 
 Malformed manifests are rejected before scanning the restore. The JSON scanner ignores quoted brackets and rejects more than three levels of nesting before decoding; number tokens must be bounded integers and duplicate keys are not allowed.
+
+
+## Compare historical baselines
+
+If only the saved inventories are available, run `compare-manifests baseline.json candidate.json --format json` (optionally `--summary-only`). Keep both manifests protected and compare versions produced from equivalent backup scope. This runs schema/path validation on both manifests and reports recorded drift; it never opens a backup directory. This cannot replace a verification of actual restored bytes. See the [main guide](../README.md#compare-saved-manifests) for commands and output details.

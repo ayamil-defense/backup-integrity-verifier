@@ -34,6 +34,54 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_compare_manifests_without_backup_tree(self):
+        (self.root / "private.txt").write_text("before")
+        self.create()
+        candidate = self.base / "candidate.json"
+        (self.root / "private.txt").write_text("after")
+        (self.root / "new.txt").touch()
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        (self.root / "private.txt").unlink()
+        (self.root / "new.txt").unlink()
+        self.root.rmdir()
+        original = (self.manifest.read_bytes(), candidate.read_bytes())
+        p = self.run_cli("compare-manifests", self.manifest, candidate, "--format", "json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(json.loads(p.stdout)["counts"],
+                         {"changed": 1, "unexpected": 1, "missing": 0, "type_changed": 0})
+        self.assertEqual((self.manifest.read_bytes(), candidate.read_bytes()), original)
+
+    def test_compare_manifests_match_and_summary(self):
+        (self.root / "private.txt").touch()
+        self.create()
+        p = self.run_cli("compare-manifests", self.manifest, self.manifest, "--format", "json", "--summary-only")
+        self.assertEqual(p.returncode, 0)
+        self.assertNotIn("changes", json.loads(p.stdout))
+        self.assertNotIn("private.txt", p.stdout + p.stderr)
+        p = self.run_cli("compare-manifests", self.manifest, self.manifest)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "MATCH"))
+
+    def test_compare_manifests_invalid_or_unavailable(self):
+        self.create()
+        candidate = self.base / "invalid.json"
+        for payload in (None, '{"schema":"wrong","entries":{}}', '{"schema":"'+app.SCHEMA+'","entries":{"../bad":{"kind":"directory"}}}'):
+            if payload is not None:
+                candidate.write_text(payload)
+            p = self.run_cli("compare-manifests", self.manifest, candidate, "--format", "json", "--summary-only")
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
+
+    def test_compare_manifests_text_summary_drift(self):
+        (self.root / "private.txt").write_text("before")
+        self.create()
+        candidate = self.base / "candidate.json"
+        (self.root / "private.txt").unlink()
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        p = self.run_cli("compare-manifests", self.manifest, candidate, "--summary-only")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("missing: 1", p.stdout)
+        self.assertNotIn("private.txt", p.stdout + p.stderr)
+
     def test_summary_only_hides_filenames(self):
         (self.root / "private.txt").write_text("before")
         self.create()
@@ -168,7 +216,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.3.0")
+        self.assertEqual(result.stdout.strip(), "0.4.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

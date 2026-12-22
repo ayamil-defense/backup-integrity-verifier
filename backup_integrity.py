@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -274,10 +274,17 @@ def main(argv=None):
     verify.add_argument("--format", choices=("json", "text"), default="text")
     verify.add_argument("--summary-only", action="store_true",
                         help="report totals without listing backup paths")
+    compare_manifests = sub.add_parser("compare-manifests",
+                                       help="compare two trusted manifest files without reading either backup tree")
+    compare_manifests.add_argument("baseline", type=Path)
+    compare_manifests.add_argument("candidate", type=Path)
+    compare_manifests.add_argument("--format", choices=("json", "text"), default="text")
+    compare_manifests.add_argument("--summary-only", action="store_true",
+                                   help="report totals without listing backup paths")
     args = ap.parse_args(argv)
     try:
-        root = ordinary(args.root)
         if args.command == "create":
+            root = ordinary(args.root)
             if args.replace and args.output is None:
                 raise ValueError("--replace requires --output")
             if args.output is not None:
@@ -290,10 +297,14 @@ def main(argv=None):
             else:
                 write_manifest(root, args.output, (payload + "\n").encode("ascii"), replace=args.replace)
             return 0
-        baseline = ordinary(args.manifest)
-        if baseline.resolve().is_relative_to(root.resolve()):
-            raise ValueError("keep the manifest outside the backup tree")
-        before, after = load_manifest(baseline), snapshot(root)
+        if args.command == "compare-manifests":
+            before, after = load_manifest(args.baseline), load_manifest(args.candidate)
+        else:
+            root = ordinary(args.root)
+            baseline = ordinary(args.manifest)
+            if baseline.resolve().is_relative_to(root.resolve()):
+                raise ValueError("keep the manifest outside the backup tree")
+            before, after = load_manifest(baseline), snapshot(root)
         changes = compare(before, after)
         counts = {key: len(value) for key, value in changes.items()}
         clean = not any(counts.values())

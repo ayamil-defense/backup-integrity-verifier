@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 · 2026-12-22
+
+- Add read-only `compare-manifests` for historical inventory drift without mounting a backup.
+- Preserve report formats, validation, v1 manifest schema and exit codes; support path-free summary output.
+- Add four CLI regression tests, including missing and invalid manifest inputs.
+
 ## 0.3.0 · 2026-12-21
 
 - Add counts-only verification with `--summary-only` in text and JSON while preserving default output and exit codes.
