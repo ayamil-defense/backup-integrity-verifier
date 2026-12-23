@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 · 2026-12-23
+
+- Add read-only `inspect-manifest` to validate a saved inventory and report exact-byte SHA-256 and path-free counts.
+- Add optional independently retained digest pins to inspection, verification, and historical comparisons. Fail closed (exit 2) on mismatch or invalid pin before backup inventory.
+- Preserve the v1 format, unpinned behavior, diff output and safe input restrictions. Add seven regression tests.
+
 ## 0.4.0 · 2026-12-22
 
 - Add read-only `compare-manifests` for historical inventory drift without mounting a backup.

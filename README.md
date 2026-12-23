@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -58,7 +58,7 @@ No-overwrite mode requires a filesystem that supports hard links, such as NTFS a
 
 | Code | What it means | What to do |
 |:---:|---|---|
-| **0** | Created a complete manifest, or all eligible restore entries matched. | Keep the baseline protected; do an application-level restore test as well. |
+| **0** | Created or inspected a valid manifest, or all eligible restore entries matched. | Keep the baseline protected; do an application-level restore test as well. |
 | **1** | Verification finished and found differences. | Review each path and explain or repair the drift. |
 | **2** | Verification was incomplete, or arguments/input were invalid. | Do not treat this as a clean comparison. Fix the cause and rerun. |
 
@@ -97,7 +97,29 @@ py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --for
 $LASTEXITCODE
 ```
 
-The first manifest is the reference; the second is the candidate. The same four diff categories, report formats and exit codes apply. Both inputs are read-only and schema/path validated. Invalid or unavailable input gives exit 2, never a partial match. The command compares recorded metadata, not actual current files. A match does not prove either backup still exists or has integrity; use `verify` against the actual restore before trusting it.
+The first manifest is the reference; the second is the candidate. The same four diff categories, report formats and exit codes apply. Both inputs are read-only and schema/path validated. Optional `--baseline-sha256` and `--candidate-sha256` pins independently check the exact bytes of each manifest. Invalid or unavailable input gives exit 2, never a partial match. The command compares recorded metadata, not actual current files. A match does not prove either backup still exists or has integrity; use `verify` against the actual restore before trusting it.
+
+## Pin trusted manifest bytes
+
+Record a fingerprint when you create a **known-good** manifest. Inspecting a saved manifest requires no backup tree and does not print its entries or paths:
+
+```sh
+python3 backup_integrity.py inspect-manifest baseline.json --format json
+# Set BASELINE_SHA to the independently retained 64-hex digest, not one from today's untrusted copy.
+python3 backup_integrity.py verify examples/synthetic-backup baseline.json --manifest-sha256 "$BASELINE_SHA" --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --baseline-sha256 "$BASELINE_SHA" --candidate-sha256 "$CANDIDATE_SHA"
+```
+
+```powershell
+py -3 .\backup_integrity.py inspect-manifest baseline.json --format json
+# Set $baselineSha to your independently retained 64-hex digest.
+py -3 .\backup_integrity.py verify .\examples\synthetic-backup baseline.json --manifest-sha256 $baselineSha --format json
+$LASTEXITCODE
+```
+
+`inspect-manifest` validates the complete v1 file and emits `status: valid`, `manifest_sha256`, `manifest_bytes`, `entries`, `files`, `directories` and `recorded_file_bytes`. The digest is SHA-256 over the exact file bytes, including whitespace, encoding and final newline. Store it in a separate protected record. A matching `--manifest-sha256` (also supported by `inspect-manifest`) confirms that the bytes match the one independently retained digest; malformed pins or mismatches return **2** with an incomplete result, before backup inventory. Uppercase hexadecimal input is accepted. The default behavior without a pin is unchanged.
+
+> A fingerprint is not a signature, proof of secure origin, or proof that the current backup is healthy. Do not compute the trusted digest from a suspected or changed manifest immediately before the check. Even reformatting equivalent JSON changes its exact-byte fingerprint. Keep the digest and the count-only report internal if they may reveal sensitive information, and keep the independent record protected from the same failure or tampering that affects the backup.
 
 ## Scope and limits
 

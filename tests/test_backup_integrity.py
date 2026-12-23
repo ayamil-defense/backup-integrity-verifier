@@ -34,6 +34,103 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_inspect_manifest_sha_and_counts_without_tree(self):
+        (self.root / "private").mkdir()
+        (self.root / "private" / "secret.txt").write_bytes(b"abc")
+        (self.root / "empty").mkdir()
+        self.create()
+        contents = self.manifest.read_bytes()
+        digest = hashlib.sha256(contents).hexdigest()
+        (self.root / "private" / "secret.txt").unlink()
+        (self.root / "private").rmdir()
+        (self.root / "empty").rmdir()
+        self.root.rmdir()
+        p = self.run_cli("inspect-manifest", self.manifest, "--format", "json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {"status": "valid",
+            "manifest_sha256": digest, "manifest_bytes": len(contents),
+            "entries": 3, "files": 1, "directories": 2, "recorded_file_bytes": 3})
+        self.assertNotIn("secret.txt", p.stdout + p.stderr)
+        p = self.run_cli("inspect-manifest", self.manifest, "--manifest-sha256", digest.upper())
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("VALID", p.stdout)
+        self.assertIn(digest, p.stdout)
+        self.assertNotIn("secret.txt", p.stdout + p.stderr)
+        self.assertEqual(self.manifest.read_bytes(), contents)
+
+    def test_pinned_verification_passes_and_reformat_fails(self):
+        (self.root / "private.txt").touch()
+        self.create()
+        trusted = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+        args = ("verify", self.root, self.manifest, "--format", "json", "--summary-only")
+        plain = self.run_cli(*args)
+        pinned = self.run_cli(*args, "--manifest-sha256", trusted)
+        self.assertEqual((pinned.returncode, pinned.stdout), (0, plain.stdout))
+        # JSON remains valid and describes the same backup, but the file bytes differ.
+        self.manifest.write_text(json.dumps(json.loads(self.manifest.read_text())))
+        self.assertEqual(self.run_cli(*args).returncode, 0)
+        p = self.run_cli(*args, "--manifest-sha256", trusted)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(json.loads(p.stdout), {"status": "incomplete", "reason": "trusted manifest SHA-256 mismatch"})
+        self.assertNotIn("private.txt", p.stdout + p.stderr)
+        self.assertNotIn(trusted, p.stdout + p.stderr)
+
+    def test_wrong_manifest_pin_rejected_before_inventory(self):
+        self.create()
+        with patch.object(app, "snapshot", side_effect=AssertionError("must not scan backup")):
+            self.assertEqual(app.main(["verify", str(self.root), str(self.manifest),
+                                      "--manifest-sha256", "f" * 64]), 2)
+
+    def test_inspect_wrong_pin_and_malformed_digest(self):
+        self.create()
+        for value in ("", "1" * 63, "1" * 65, "g" * 64, "ff" * 32):
+            with self.subTest(value=value):
+                p = self.run_cli("inspect-manifest", self.manifest, "--format", "json",
+                                 "--manifest-sha256", value)
+                self.assertEqual(p.returncode, 2)
+                doc = json.loads(p.stdout)
+                self.assertEqual(doc["status"], "incomplete")
+                self.assertNotIn("manifest_sha256", doc)
+
+    def test_inspect_matching_digest_does_not_accept_invalid_manifest(self):
+        for value in (b'{"schema":"incorrect","entries":{}}',
+                      b'{"schema":"ayamil.backup-integrity/v1","entries":{"../private":{"kind":"directory"}}}'):
+            with self.subTest(value=value):
+                self.manifest.write_bytes(value)
+                p = self.run_cli("inspect-manifest", self.manifest, "--format", "json",
+                                 "--manifest-sha256", hashlib.sha256(value).hexdigest())
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
+                self.assertNotIn("../private", p.stdout + p.stderr)
+
+    def test_compare_pins_independently_and_preserves_drift_status(self):
+        self.create()
+        candidate = self.base / "candidate.json"
+        (self.root / "private.txt").write_bytes(b"new")
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        baseline_sha = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+        candidate_sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        args = ("compare-manifests", self.manifest, candidate, "--format", "json", "--summary-only")
+        good = self.run_cli(*args, "--baseline-sha256", baseline_sha, "--candidate-sha256", candidate_sha)
+        self.assertEqual(good.returncode, 1)
+        self.assertEqual(json.loads(good.stdout)["counts"]["unexpected"], 1)
+        for flag in ("--candidate-sha256", "--baseline-sha256"):
+            p = self.run_cli(*args, flag, "0" * 64)
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(json.loads(p.stdout), {"status": "incomplete", "reason": "trusted manifest SHA-256 mismatch"})
+            self.assertNotIn("private.txt", p.stdout + p.stderr)
+
+    def test_inspect_linked_manifest_rejected(self):
+        self.create()
+        target = self.base / "linked.json"
+        try:
+            target.symlink_to(self.manifest)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable")
+        p = self.run_cli("inspect-manifest", target, "--format", "json")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
+
     def test_compare_manifests_without_backup_tree(self):
         (self.root / "private.txt").write_text("before")
         self.create()
@@ -216,7 +313,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.4.0")
+        self.assertEqual(result.stdout.strip(), "0.5.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

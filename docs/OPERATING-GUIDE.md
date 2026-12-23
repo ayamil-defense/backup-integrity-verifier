@@ -58,3 +58,10 @@ Malformed manifests are rejected before scanning the restore. The JSON scanner i
 ## Compare historical baselines
 
 If only the saved inventories are available, run `compare-manifests baseline.json candidate.json --format json` (optionally `--summary-only`). Keep both manifests protected and compare versions produced from equivalent backup scope. This runs schema/path validation on both manifests and reports recorded drift; it never opens a backup directory. This cannot replace a verification of actual restored bytes. See the [main guide](../README.md#compare-saved-manifests) for commands and output details.
+
+
+## Pin a manifest's exact file bytes
+
+At baseline creation time, run `inspect-manifest baseline.json --format json` and save `manifest_sha256` in a separate protected record you control. The command validates the v1 file, omits paths and lists recorded counts and byte totals. No backup tree is opened. To verify a later restore, pass the independently retained 64-character hexadecimal digest after `verify ROOT baseline.json --manifest-sha256`. `inspect-manifest` accepts the same optional pin. For historical comparisons, pass the appropriate stored pins with `--baseline-sha256` and `--candidate-sha256`, independently. Do not substitute a fresh digest from a potentially damaged file.
+
+A mismatch or invalid pin is incomplete (exit 2), not backup drift; reformatting JSON, newline conversion or changing encoding also changes the fingerprint. The tool checks the exact same bounded bytes that it decodes, preserving the existing traversal, input validation and limits. A successful inspect means only that the manifest conforms to the schema (and matches a supplied pin, if any). It never proves the current tree still matches. Protect digest records and reports and carry out actual restore verification. For examples covering both Linux and Windows, see [Pin trusted manifest bytes](../README.md#pin-trusted-manifest-bytes).

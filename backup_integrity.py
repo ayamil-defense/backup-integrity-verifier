@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -157,8 +157,14 @@ def invalid_number(_value):
     raise ValueError("manifest numbers must be integers")
 
 
-def load_manifest(path):
-    _, data = read_regular(ordinary(path), MAX_MANIFEST, digest=False)
+def read_manifest(path, expected_sha256=None):
+    """Validate and fingerprint the exact same bounded bytes used for decoding."""
+    if expected_sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", expected_sha256):
+        raise ValueError("expected manifest SHA-256 must contain 64 hexadecimal characters")
+    size, data = read_regular(ordinary(path), MAX_MANIFEST, digest=False)
+    sha256 = hashlib.sha256(data).hexdigest()
+    if expected_sha256 is not None and sha256 != expected_sha256.lower():
+        raise ValueError("trusted manifest SHA-256 mismatch")
     check_json_depth(data)
     try:
         manifest = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
@@ -191,7 +197,19 @@ def load_manifest(path):
         total += row["size"]
         if total > MAX_BYTES:
             raise ValueError("manifest byte limit exceeded")
-    return rows
+    return rows, sha256, size
+
+
+def load_manifest(path, expected_sha256=None):
+    return read_manifest(path, expected_sha256)[0]
+
+
+def inspect_manifest(path, expected_sha256=None):
+    rows, sha256, size = read_manifest(path, expected_sha256)
+    files = sum(row["kind"] == "file" for row in rows.values())
+    return {"status": "valid", "manifest_sha256": sha256, "manifest_bytes": size,
+            "entries": len(rows), "files": files, "directories": len(rows) - files,
+            "recorded_file_bytes": sum(row["size"] for row in rows.values() if row["kind"] == "file")}
 
 
 def compare(expected, actual):
@@ -272,6 +290,8 @@ def main(argv=None):
     verify.add_argument("root", type=Path)
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--format", choices=("json", "text"), default="text")
+    verify.add_argument("--manifest-sha256", metavar="HEX",
+                        help="require the independently stored SHA-256 of the exact baseline file")
     verify.add_argument("--summary-only", action="store_true",
                         help="report totals without listing backup paths")
     compare_manifests = sub.add_parser("compare-manifests",
@@ -281,6 +301,16 @@ def main(argv=None):
     compare_manifests.add_argument("--format", choices=("json", "text"), default="text")
     compare_manifests.add_argument("--summary-only", action="store_true",
                                    help="report totals without listing backup paths")
+    compare_manifests.add_argument("--baseline-sha256", metavar="HEX",
+                                   help="require the independently stored SHA-256 of the baseline file")
+    compare_manifests.add_argument("--candidate-sha256", metavar="HEX",
+                                   help="require the independently stored SHA-256 of the candidate file")
+    inspect = sub.add_parser("inspect-manifest",
+                             help="validate a saved manifest and report its exact-byte SHA-256 and totals")
+    inspect.add_argument("manifest", type=Path)
+    inspect.add_argument("--format", choices=("json", "text"), default="text")
+    inspect.add_argument("--manifest-sha256", metavar="HEX",
+                         help="require an independently stored manifest SHA-256")
     args = ap.parse_args(argv)
     try:
         if args.command == "create":
@@ -297,14 +327,25 @@ def main(argv=None):
             else:
                 write_manifest(root, args.output, (payload + "\n").encode("ascii"), replace=args.replace)
             return 0
+        if args.command == "inspect-manifest":
+            report = inspect_manifest(args.manifest, args.manifest_sha256)
+            if args.format == "json":
+                emit(report)
+            else:
+                print("VALID")
+                for key, value in report.items():
+                    if key != "status":
+                        print(f"{key}: {value}")
+            return 0
         if args.command == "compare-manifests":
-            before, after = load_manifest(args.baseline), load_manifest(args.candidate)
+            before = load_manifest(args.baseline, args.baseline_sha256)
+            after = load_manifest(args.candidate, args.candidate_sha256)
         else:
             root = ordinary(args.root)
             baseline = ordinary(args.manifest)
             if baseline.resolve().is_relative_to(root.resolve()):
                 raise ValueError("keep the manifest outside the backup tree")
-            before, after = load_manifest(baseline), snapshot(root)
+            before, after = load_manifest(baseline, args.manifest_sha256), snapshot(root)
         changes = compare(before, after)
         counts = {key: len(value) for key, value in changes.items()}
         clean = not any(counts.values())
