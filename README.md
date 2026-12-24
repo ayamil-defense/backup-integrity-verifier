@@ -123,7 +123,7 @@ $LASTEXITCODE
 
 ## Scope and limits
 
-- Use only backups you own or are authorized to verify. Quiet the backup or restore first. Unexpected changes that are detected make the check incomplete; this is not an atomic snapshot or a defense against hostile concurrent writers.
+- Use only backups you own or are authorized to verify. Quiet the backup or restore first. After hashing and enumerating entries, the verifier rechecks the observed path metadata (type, link status, identity, size and timestamps) before it publishes a manifest or compares results. Earlier files or directories changed while later entries are read can therefore make the check incomplete (exit 2), without emitting a partial diff or replacing a previous manifest. This bounded pass does not rehash file contents, create an atomic snapshot, or defend against hostile writers or changes occurring after an entry's final check. Quiet the tree and use a filesystem snapshot when consistency is critical.
 - Linked and special entries are rejected, including symlinks, regular-file hard links, observed Windows reparse points, and different-device entries. This does not detect every same-device mount alias.
 - Limits: 100,000 entries, 16 GiB total regular-file bytes, 64 MiB of manifest JSON and 64 path components. Names that collide under case folding or Unicode normalization are rejected.
 - An attacker that can replace both the backup and its manifest can hide changes. A manifest is not a signature. Retain it independently and protect it from modification. File paths in reports can still be sensitive.

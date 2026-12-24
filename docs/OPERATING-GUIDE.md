@@ -25,7 +25,7 @@ Use a directory you control. The publication step does not guarantee durability 
 
 ## What a clean result means
 
-A clean result means the eligible regular files matched the manifest at check time. It does not validate filesystem ACLs, ownership, timestamps, storage health, application consistency or retention compliance. Do not use the utility on a directory that an untrusted process can mutate during the scan. Check only trees you own or have explicit permission to examine. Treat reports as internal: path names can reveal sensitive project information even when file contents are never printed.
+A clean result means the eligible regular files matched the manifest at check time. It does not validate filesystem ACLs, ownership, timestamps, storage health, application consistency or retention compliance. After reading the content, the tool rechecks observed metadata for each file, directory and root, up to the existing entry limit, without rereading file bytes. A detected late change makes the result incomplete (exit 2). Stop backup/sync jobs and rerun; on filesystems with coarse or unreliable metadata or where a consistent view is essential, verify a stable filesystem snapshot instead. This check is not atomic, and changes after final checks or undetectable metadata-preserving mutations may be missed. Do not use the utility on a directory that an untrusted process can mutate during the scan. Check only trees you own or have explicit permission to examine. Treat reports as internal: path names can reveal sensitive project information even when file contents are never printed.
 
 ## Separate a difference from an incomplete check
 

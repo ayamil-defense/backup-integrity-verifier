@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 · 2026-12-24
+
+- Add a bounded final metadata-stability pass over the inventoried files, directories and root to detect changes after earlier entries were read.
+- Return incomplete (exit 2) rather than publishing a stale manifest or presenting a partial comparison when a late change is detected.
+- Keep the v1 schema, read-only historical commands, privacy and existing limits. Add four deterministic synthetic regression tests; this is not an atomic snapshot.
+
 ## 0.5.0 · 2026-12-23
 
 - Add read-only `inspect-manifest` to validate a saved inventory and report exact-byte SHA-256 and path-free counts.

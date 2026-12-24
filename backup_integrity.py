@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -76,12 +76,19 @@ def read_regular(path, cap, digest=True):
     return total, data.hexdigest() if digest else bytes(data)
 
 
+def inventory_signature(info):
+    """Path-side identity and metadata used for the bounded final stability check."""
+    return (stat.S_IFMT(info.st_mode), linked(info), info.st_nlink, *fingerprint(info))
+
+
 def snapshot(root, *, max_entries=MAX_ENTRIES, max_bytes=MAX_BYTES):
     root = ordinary(root)
     root_info = root.lstat()
     if not stat.S_ISDIR(root_info.st_mode):
         raise ValueError("root must be a directory")
     rows, keys, stack = {}, set(), [(root, "", root_info)]
+    # Store only metadata, never file content. One row per entry plus the root.
+    observations = [(root, inventory_signature(root_info))]
     total = 0
     while stack:
         folder, prefix, original = stack.pop()
@@ -101,17 +108,27 @@ def snapshot(root, *, max_entries=MAX_ENTRIES, max_bytes=MAX_BYTES):
                 if linked(info) or info.st_dev != root_info.st_dev:
                     raise ValueError("linked path or foreign filesystem")
                 local = folder / entry.name
+                observations.append((local, inventory_signature(info)))
                 if stat.S_ISDIR(info.st_mode):
                     rows[path] = {"kind": "directory"}
                     stack.append((local, path + "/", info))
                 elif stat.S_ISREG(info.st_mode):
                     size, sha = read_regular(ordinary(local), max_bytes - total)
+                    if inventory_signature(local.lstat()) != inventory_signature(info):
+                        raise ValueError("file changed during inventory")
                     total += size
                     rows[path] = {"kind": "file", "size": size, "sha256": sha}
                 else:
                     raise ValueError("special file is not supported")
         if fingerprint(folder.lstat()) != fingerprint(before):
             raise ValueError("directory changed during inventory")
+    # Earlier entries may change after their individual read or enumeration.
+    # Recheck them once (including the root last) before using or publishing rows.
+    # It is not a second content scan and cannot make the inventory atomic.
+    for local, signature in reversed(observations):
+        current = ordinary(local).lstat()
+        if inventory_signature(current) != signature:
+            raise ValueError("tree changed before inventory completed")
     return rows
 
 

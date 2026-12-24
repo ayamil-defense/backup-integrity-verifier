@@ -1,3 +1,5 @@
+import contextlib
+import io
 import hashlib
 import json
 import os
@@ -130,6 +132,73 @@ class BackupIntegrity(unittest.TestCase):
         p = self.run_cli("inspect-manifest", target, "--format", "json")
         self.assertEqual(p.returncode, 2)
         self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
+
+    def test_file_modified_after_hash_is_incomplete(self):
+        for name in ("private-first", "private-second"):
+            (self.root / name).write_bytes(b"old")
+        self.create()
+        original = app.read_regular
+        read = []
+        def mutate_earlier(path, cap, digest=True):
+            result = original(path, cap, digest)
+            if digest:
+                read.append(path)
+                if len(read) == 2:
+                    read[0].write_bytes(b"later mutation")
+            return result
+        out = io.StringIO()
+        with patch.object(app, "read_regular", side_effect=mutate_earlier), contextlib.redirect_stdout(out):
+            code = app.main(["verify", str(self.root), str(self.manifest),
+                             "--format", "json", "--summary-only"])
+        self.assertEqual(len(read), 2)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "incomplete",
+            "reason": "tree changed before inventory completed"})
+        self.assertNotIn("private-", out.getvalue())
+
+    def test_root_changed_while_hashing_nested_file_is_incomplete(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        (nested / "data").write_bytes(b"data")
+        original = app.read_regular
+        def add_root_entry(path, cap, digest=True):
+            result = original(path, cap, digest)
+            (self.root / "late").touch()
+            # Explicitly change root mtime to avoid coarse timestamp filesystems.
+            info = self.root.stat()
+            os.utime(self.root, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+            return result
+        with patch.object(app, "read_regular", side_effect=add_root_entry):
+            with self.assertRaisesRegex(ValueError, "tree changed before inventory completed"):
+                app.snapshot(self.root)
+
+    def test_late_mutation_cannot_replace_baseline(self):
+        for name in ("one", "two"):
+            (self.root / name).write_bytes(b"x")
+        self.create()
+        old = self.manifest.read_bytes()
+        original = app.read_regular
+        read = []
+        def mutate_earlier(path, cap, digest=True):
+            result = original(path, cap, digest)
+            read.append(path)
+            if len(read) == 2:
+                read[0].write_bytes(b"longer")
+            return result
+        err = io.StringIO()
+        with patch.object(app, "read_regular", side_effect=mutate_earlier), contextlib.redirect_stderr(err):
+            code = app.main(["create", str(self.root), "-o", str(self.manifest), "--replace"])
+        self.assertEqual(code, 2)
+        self.assertIn("tree changed before inventory completed", err.getvalue())
+        self.assertEqual(self.manifest.read_bytes(), old)
+        self.assertFalse(list(self.base.glob(".backup-integrity-*.tmp")))
+
+    def test_manifest_only_commands_do_not_scan_tree(self):
+        self.create()
+        out = io.StringIO()
+        with patch.object(app, "snapshot", side_effect=AssertionError("must not scan tree")), contextlib.redirect_stdout(out):
+            self.assertEqual(app.main(["inspect-manifest", str(self.manifest)]), 0)
+            self.assertEqual(app.main(["compare-manifests", str(self.manifest), str(self.manifest)]), 0)
 
     def test_compare_manifests_without_backup_tree(self):
         (self.root / "private.txt").write_text("before")
@@ -313,7 +382,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.5.0")
+        self.assertEqual(result.stdout.strip(), "0.6.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")
