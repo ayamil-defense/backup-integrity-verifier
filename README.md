@@ -136,4 +136,4 @@ python3 -m unittest discover -s tests -v
 python3 -m py_compile backup_integrity.py
 ```
 
-On Windows use `py -3` in place of `python3`. See the [operating guide](docs/OPERATING-GUIDE.md) for baseline handling and restore practices.
+On Windows use `py -3` in place of `python3`. The repository's [test workflow](.github/workflows/tests.yml) runs synthetic regressions and syntax/version checks on Linux and Windows with Python 3.11 and 3.13. See the [operating guide](docs/OPERATING-GUIDE.md) for baseline handling and restore practices.

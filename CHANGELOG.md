@@ -5,6 +5,7 @@
 - Add a bounded final metadata-stability pass over the inventoried files, directories and root to detect changes after earlier entries were read.
 - Return incomplete (exit 2) rather than publishing a stale manifest or presenting a partial comparison when a late change is detected.
 - Keep the v1 schema, read-only historical commands, privacy and existing limits. Add four deterministic synthetic regression tests; this is not an atomic snapshot.
+- Add a least-permission Linux/Windows CI matrix for Python 3.11 and 3.13 using synthetic fixtures only.
 
 ## 0.5.0 · 2026-12-23
 
