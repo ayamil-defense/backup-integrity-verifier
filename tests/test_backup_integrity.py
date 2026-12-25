@@ -200,6 +200,100 @@ class BackupIntegrity(unittest.TestCase):
             self.assertEqual(app.main(["inspect-manifest", str(self.manifest)]), 0)
             self.assertEqual(app.main(["compare-manifests", str(self.manifest), str(self.manifest)]), 0)
 
+    def test_content_matches_unique_pair_keeps_drift_status(self):
+        (self.root / "private-old").write_bytes(b"payload")
+        (self.root / "ordinary").write_bytes(b"different")
+        self.create()
+        (self.root / "private-old").rename(self.root / "private-new")
+        p = self.run_cli("verify", self.root, self.manifest, "--format", "json", "--content-matches")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["status"], "different")
+        self.assertEqual(doc["counts"], {"missing": 1, "unexpected": 1, "changed": 0, "type_changed": 0})
+        self.assertEqual(doc["content_matches"], {"unique_pairs": 1, "paired_bytes": 7,
+            "ambiguous_content_groups": 0, "pairs": [{"missing_path": "private-old",
+            "unexpected_path": "private-new", "bytes": 7}]})
+        self.assertNotIn(hashlib.sha256(b"payload").hexdigest(), p.stdout)
+        p = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("content_matches", json.loads(p.stdout))
+
+    def test_content_matches_duplication_anywhere_is_ambiguous(self):
+        (self.root / "old").write_bytes(b"duplicated")
+        (self.root / "still-here").write_bytes(b"duplicated")
+        self.create()
+        (self.root / "old").rename(self.root / "new")
+        p = self.run_cli("verify", self.root, self.manifest, "--content-matches", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["content_matches"], {"unique_pairs": 0,
+            "paired_bytes": 0, "ambiguous_content_groups": 1, "pairs": []})
+
+    def test_content_matches_many_to_many_not_expanded(self):
+        old = {f"old-{i}": {"kind": "file", "size": 4, "sha256": "a" * 64} for i in range(1000)}
+        new = {f"new-{i}": {"kind": "file", "size": 4, "sha256": "a" * 64} for i in range(1000)}
+        self.assertEqual(app.content_matches(old, new, app.compare(old, new)),
+            {"unique_pairs": 0, "paired_bytes": 0, "ambiguous_content_groups": 1, "pairs": []})
+
+    def test_content_matches_summary_omits_paths_in_both_formats(self):
+        (self.root / "private-old").write_bytes(b"payload")
+        self.create()
+        (self.root / "private-old").rename(self.root / "private-new")
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("verify", self.root, self.manifest, "--summary-only",
+                                 "--content-matches", "--format", fmt)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertNotIn("private-", p.stdout + p.stderr)
+                self.assertNotIn(hashlib.sha256(b"payload").hexdigest(), p.stdout)
+                if fmt == "json":
+                    doc = json.loads(p.stdout)
+                    self.assertNotIn("changes", doc)
+                    self.assertEqual(doc["content_matches"], {"unique_pairs": 1, "paired_bytes": 7,
+                        "ambiguous_content_groups": 0})
+                else:
+                    self.assertIn("content_matches_unique_pairs: 1", p.stdout)
+                    self.assertIn("content_matches_paired_bytes: 7", p.stdout)
+
+    def test_historical_content_matches_without_tree_and_pins(self):
+        (self.root / "before").write_bytes(b"sample")
+        self.create()
+        (self.root / "before").rename(self.root / "after")
+        candidate = self.base / "candidate.json"
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        (self.root / "after").unlink()
+        self.root.rmdir()
+        args = ("compare-manifests", self.manifest, candidate, "--content-matches", "--format", "json",
+                "--baseline-sha256", hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+                "--candidate-sha256", hashlib.sha256(candidate.read_bytes()).hexdigest())
+        p = self.run_cli(*args)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["content_matches"]["pairs"],
+                         [{"missing_path": "before", "unexpected_path": "after", "bytes": 6}])
+
+    def test_empty_files_and_directories_not_counted_as_content_matches(self):
+        (self.root / "empty-file").touch()
+        (self.root / "empty-folder").mkdir()
+        self.create()
+        (self.root / "empty-file").rename(self.root / "other-file")
+        (self.root / "empty-folder").rename(self.root / "other-folder")
+        p = self.run_cli("verify", self.root, self.manifest, "--content-matches", "--format", "json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(json.loads(p.stdout)["content_matches"], {"unique_pairs": 0,
+            "paired_bytes": 0, "ambiguous_content_groups": 0, "pairs": []})
+
+    def test_content_matches_clean_and_incomplete(self):
+        (self.root / "normal").write_bytes(b"content")
+        self.create()
+        p = self.run_cli("verify", self.root, self.manifest, "--content-matches", "--format", "json")
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(json.loads(p.stdout)["content_matches"], {"unique_pairs": 0,
+            "paired_bytes": 0, "ambiguous_content_groups": 0, "pairs": []})
+        self.manifest.write_text("broken")
+        p = self.run_cli("verify", self.root, self.manifest, "--content-matches", "--format", "json")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
+        self.assertNotIn("content_matches", json.loads(p.stdout))
+
     def test_compare_manifests_without_backup_tree(self):
         (self.root / "private.txt").write_text("before")
         self.create()
@@ -382,7 +476,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.6.0")
+        self.assertEqual(result.stdout.strip(), "0.7.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

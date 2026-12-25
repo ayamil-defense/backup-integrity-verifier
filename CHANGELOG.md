@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 · 2026-12-25
+
+- Add optional `--content-matches` to locate unique identical-content hints between missing and unexpected nonempty files in a complete restore or historical manifest comparison.
+- Require one occurrence per entire inventory and count ambiguous duplicate-content groups without enumerating candidate combinations. Preserve path-free summary mode, report defaults, exit codes and manifest v1 compatibility.
+- Add seven synthetic regression tests for unique/ambiguous content, historical pins, privacy, empty files and incomplete checks. No extra file reads or remediation.
+
 ## 0.6.0 · 2026-12-24
 
 - Add a bounded final metadata-stability pass over the inventoried files, directories and root to detect changes after earlier entries were read.

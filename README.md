@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -98,6 +98,27 @@ $LASTEXITCODE
 ```
 
 The first manifest is the reference; the second is the candidate. The same four diff categories, report formats and exit codes apply. Both inputs are read-only and schema/path validated. Optional `--baseline-sha256` and `--candidate-sha256` pins independently check the exact bytes of each manifest. Invalid or unavailable input gives exit 2, never a partial match. The command compares recorded metadata, not actual current files. A match does not prove either backup still exists or has integrity; use `verify` against the actual restore before trusting it.
+
+## Locate identical content
+
+A restore may contain a file's original bytes under a different location. With `--content-matches`, the verifier adds optional evidence to help investigate missing and unexpected files:
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --content-matches --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --content-matches --summary-only
+```
+
+```powershell
+py -3 .\backup_integrity.py verify RESTORE baseline.json --content-matches --format json
+$LASTEXITCODE
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --content-matches --summary-only
+```
+
+A hint is reported only for a **nonempty regular file** that is missing from the candidate and an unexpected file with identical recorded SHA-256 and byte size. The content identity must occur exactly once in each entire inventory. If both missing and unexpected paths share an identity but either inventory contains multiple copies, the identity is counted as an ambiguous group, not expanded into possible path pairs. Empty files and directories are excluded. No extra content reads are needed.
+
+With the flag, JSON adds a `content_matches` object containing `unique_pairs`, `paired_bytes`, and `ambiguous_content_groups`. Detailed mode also includes sorted `pairs` rows with `missing_path`, `unexpected_path`, and `bytes`. The text report prints equivalent totals and candidate path mappings. `--summary-only` removes all paths, including the pairs, and no content hashes are printed. Without the flag, existing reports remain unchanged.
+
+> An identical-content hint is **not proof of a rename, provenance, or a valid restore**. It may be a copied file or coincidental duplicate content. Missing and unexpected paths remain differences (exit 1), even when every missing file has an identical-content hint. The verifier does not move, repair or restore anything. Review privately and verify the expected path after any authorized recovery.
 
 ## Pin trusted manifest bytes
 

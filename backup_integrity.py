@@ -1,5 +1,6 @@
 """Create trusted manifests and verify backups without modifying the backup tree."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -243,6 +244,44 @@ def compare(expected, actual):
     return buckets
 
 
+def content_identity(row):
+    """A nonempty regular file's recorded size and digest, not its path."""
+    if row["kind"] == "file" and row["size"] > 0:
+        return row["size"], row["sha256"]
+    return None
+
+
+def content_matches(expected, actual, changes):
+    """Find unique identical-content hints between missing and unexpected paths.
+
+    Count occurrences across the entire two inventories, not only changed paths.
+    Duplicate content is ambiguous. No cross-product of candidate paths is built.
+    These hints do not alter the primary comparison or assert a rename.
+    """
+    before_counts = Counter(key for row in expected.values() if (key := content_identity(row)) is not None)
+    after_counts = Counter(key for row in actual.values() if (key := content_identity(row)) is not None)
+
+    def first_paths(rows, paths):
+        result = {}
+        for path in paths:
+            key = content_identity(rows[path])
+            if key is not None:
+                result.setdefault(key, path)
+        return result
+
+    missing = first_paths(expected, changes["missing"])
+    unexpected = first_paths(actual, changes["unexpected"])
+    pairs, ambiguous = [], 0
+    for key in missing.keys() & unexpected.keys():
+        if before_counts[key] == after_counts[key] == 1:
+            pairs.append({"missing_path": missing[key], "unexpected_path": unexpected[key], "bytes": key[0]})
+        else:
+            ambiguous += 1
+    pairs.sort(key=lambda pair: (pair["missing_path"], pair["unexpected_path"]))
+    return {"unique_pairs": len(pairs), "paired_bytes": sum(pair["bytes"] for pair in pairs),
+            "ambiguous_content_groups": ambiguous, "pairs": pairs}
+
+
 def emit(doc):
     print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
 
@@ -311,6 +350,8 @@ def main(argv=None):
                         help="require the independently stored SHA-256 of the exact baseline file")
     verify.add_argument("--summary-only", action="store_true",
                         help="report totals without listing backup paths")
+    verify.add_argument("--content-matches", action="store_true",
+                        help="report unique identical-content hints between missing and unexpected files")
     compare_manifests = sub.add_parser("compare-manifests",
                                        help="compare two trusted manifest files without reading either backup tree")
     compare_manifests.add_argument("baseline", type=Path)
@@ -322,6 +363,8 @@ def main(argv=None):
                                    help="require the independently stored SHA-256 of the baseline file")
     compare_manifests.add_argument("--candidate-sha256", metavar="HEX",
                                    help="require the independently stored SHA-256 of the candidate file")
+    compare_manifests.add_argument("--content-matches", action="store_true",
+                                   help="report identical-content hints from recorded manifest digests")
     inspect = sub.add_parser("inspect-manifest",
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
     inspect.add_argument("manifest", type=Path)
@@ -366,11 +409,16 @@ def main(argv=None):
         changes = compare(before, after)
         counts = {key: len(value) for key, value in changes.items()}
         clean = not any(counts.values())
+        hints = content_matches(before, after, changes) if args.content_matches else None
+        if hints is not None and args.summary_only:
+            del hints["pairs"]
         if args.format == "json":
             report = {"status": "match" if clean else "different", "counts": counts,
                       "expected_entries": len(before), "actual_entries": len(after)}
             if not args.summary_only:
                 report["changes"] = changes
+            if hints is not None:
+                report["content_matches"] = hints
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -383,6 +431,13 @@ def main(argv=None):
                 for key, paths in changes.items():
                     for path in paths:
                         print(f"{key}: {ascii(path)}")
+            if hints is not None:
+                print(f"content_matches_unique_pairs: {hints['unique_pairs']}")
+                print(f"content_matches_paired_bytes: {hints['paired_bytes']}")
+                print(f"content_matches_ambiguous_groups: {hints['ambiguous_content_groups']}")
+                for pair in hints.get("pairs", ()):
+                    print(f"content_match: {ascii(pair['missing_path'])} -> "
+                          f"{ascii(pair['unexpected_path'])} ({pair['bytes']} bytes)")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)
