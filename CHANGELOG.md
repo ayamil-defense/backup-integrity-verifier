@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 · 2026-12-26
+
+- Add optional `--byte-impact` on restore and historical manifest comparisons, reporting logical file-byte totals, signed net delta, affected bytes and per-category expected/actual sizes.
+- Count each differing path once, including descendants of type-changed directories, without extra file reads. Preserve path-free summary mode, existing defaults, v1 schema and exit codes; do not emit partial impact on incomplete checks.
+- Add eight synthetic regressions for mixed and nested changes, clean and zero-byte drift, signed totals, privacy, flag composition, historical pins, incomplete checks and bounded integers.
+
 ## 0.7.0 · 2026-12-25
 
 - Add optional `--content-matches` to locate unique identical-content hints between missing and unexpected nonempty files in a complete restore or historical manifest comparison.

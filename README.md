@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Measure byte impact](#measure-byte-impact) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -119,6 +119,36 @@ A hint is reported only for a **nonempty regular file** that is missing from the
 With the flag, JSON adds a `content_matches` object containing `unique_pairs`, `paired_bytes`, and `ambiguous_content_groups`. Detailed mode also includes sorted `pairs` rows with `missing_path`, `unexpected_path`, and `bytes`. The text report prints equivalent totals and candidate path mappings. `--summary-only` removes all paths, including the pairs, and no content hashes are printed. Without the flag, existing reports remain unchanged.
 
 > An identical-content hint is **not proof of a rename, provenance, or a valid restore**. It may be a copied file or coincidental duplicate content. Missing and unexpected paths remain differences (exit 1), even when every missing file has an identical-content hint. The verifier does not move, repair or restore anything. Review privately and verify the expected path after any authorized recovery.
+
+## Measure byte impact
+
+Counts alone can hide the difference between a missing note and a large missing archive. Add `--byte-impact` to a completed restore or historical manifest comparison to report logical file-byte totals:
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --format json --summary-only --byte-impact
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --byte-impact
+```
+
+```powershell
+py -3 .\backup_integrity.py verify RESTORE baseline.json --format json --summary-only --byte-impact
+$LASTEXITCODE
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --byte-impact
+```
+
+JSON adds a `byte_impact` object. Text emits equivalent fields with a `byte_impact_` prefix. Both keep the primary comparison and existing exit codes.
+
+| Field | Meaning |
+|---|---|
+| `expected_file_bytes` | Total logical bytes of all regular files in the trusted inventory. |
+| `actual_file_bytes` | Total logical bytes of all regular files in the candidate inventory. |
+| `net_file_bytes` | Candidate minus expected bytes; signed, so a negative value means the candidate contains fewer recorded file bytes. |
+| `affected_expected_file_bytes` | Expected logical bytes at paths in any of the four difference categories. |
+| `affected_actual_file_bytes` | Candidate logical bytes at paths in any of the four difference categories. |
+| `by_category` | For each of `missing`, `unexpected`, `changed`, and `type_changed`, the expected and actual logical file-byte totals at those paths. |
+
+Absent paths, directories and empty files contribute zero bytes; descendant files under a missing, added or type-changed directory are each counted at their own paths, without double-counting. A same-size content change still counts as affected; directory-only drift may have zero byte impact and still exits 1. The new fields never contain paths or hashes, but **use `--summary-only`** to also remove paths from the primary report. Totals can reveal sensitive backup sizes; review before sharing. The flag composes with `--content-matches` and digest pins without changing their behavior. It is absent by default and no byte-impact metrics are emitted on an incomplete check (exit 2).
+
+These are recorded logical file sizes, not allocated disk space, transfer volume, recoverable bytes, severity scores or a promise of repair cost. A zero net delta does not imply a match. The tool does not reread files, access another backup tree, repair anything or change the v1 schema to obtain these totals. For a historical comparison, totals describe the two validated manifests, not a current filesystem.
 
 ## Pin trusted manifest bytes
 

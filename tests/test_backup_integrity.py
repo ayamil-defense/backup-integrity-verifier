@@ -294,6 +294,155 @@ class BackupIntegrity(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
         self.assertNotIn("content_matches", json.loads(p.stdout))
 
+    def test_byte_impact_all_categories_and_nested_type_changes(self):
+        (self.root / "private-dir").mkdir()
+        (self.root / "private-dir" / "child").write_bytes(b"abc")
+        values = {"private-kept": b"KEEP", "private-missing": b"old",
+                  "private-changed": b"four", "private-same-size": b"ab",
+                  "private-file": b"12345", "private-empty": b""}
+        for name, data in values.items():
+            (self.root / name).write_bytes(data)
+        self.create()
+        (self.root / "private-dir" / "child").unlink()
+        (self.root / "private-dir").rmdir()
+        (self.root / "private-dir").write_bytes(b"1234567")
+        (self.root / "private-file").unlink()
+        (self.root / "private-file").mkdir()
+        (self.root / "private-file" / "new-child").write_bytes(b"12345678")
+        (self.root / "private-missing").unlink()
+        (self.root / "private-changed").write_bytes(b"xx")
+        (self.root / "private-same-size").write_bytes(b"cd")
+        (self.root / "private-empty").rename(self.root / "private-new-empty")
+        (self.root / "private-new").write_bytes(b"x")
+        p = self.run_cli("verify", self.root, self.manifest, "--byte-impact", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["counts"], {"missing": 3, "unexpected": 3,
+            "changed": 2, "type_changed": 2})
+        self.assertEqual(doc["byte_impact"], {
+            "expected_file_bytes": 21, "actual_file_bytes": 24, "net_file_bytes": 3,
+            "affected_expected_file_bytes": 17, "affected_actual_file_bytes": 20,
+            "by_category": {
+                "missing": {"expected_file_bytes": 6, "actual_file_bytes": 0},
+                "unexpected": {"expected_file_bytes": 0, "actual_file_bytes": 9},
+                "changed": {"expected_file_bytes": 6, "actual_file_bytes": 4},
+                "type_changed": {"expected_file_bytes": 5, "actual_file_bytes": 7},
+            }})
+        self.assertEqual(len(doc["changes"]["type_changed"]), 2)
+        self.assertNotIn(hashlib.sha256(b"KEEP").hexdigest(), p.stdout)
+
+    def test_byte_impact_clean_with_unchanged_content(self):
+        (self.root / "private-kept").write_bytes(b"123456")
+        self.create()
+        p = self.run_cli("verify", self.root, self.manifest, "--byte-impact",
+                         "--format", "json", "--summary-only")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["status"], "match")
+        impact = doc["byte_impact"]
+        self.assertEqual(impact["expected_file_bytes"], 6)
+        self.assertEqual(impact["actual_file_bytes"], 6)
+        self.assertEqual(impact["net_file_bytes"], 0)
+        self.assertEqual(impact["affected_expected_file_bytes"], 0)
+        self.assertEqual(impact["affected_actual_file_bytes"], 0)
+        self.assertTrue(all(v == {"expected_file_bytes": 0, "actual_file_bytes": 0}
+                            for v in impact["by_category"].values()))
+
+    def test_byte_impact_empty_tree_and_directory_only_drift(self):
+        self.create()
+        (self.root / "private-directory").mkdir()
+        p = self.run_cli("verify", self.root, self.manifest, "--byte-impact",
+                         "--format", "json", "--summary-only")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["counts"]["unexpected"], 1)
+        impact = doc["byte_impact"]
+        self.assertEqual(impact["net_file_bytes"], 0)
+        self.assertEqual(impact["expected_file_bytes"], 0)
+        self.assertEqual(impact["actual_file_bytes"], 0)
+        self.assertEqual(impact["affected_actual_file_bytes"], 0)
+        self.assertNotIn("private-directory", p.stdout + p.stderr)
+
+    def test_byte_impact_signed_delta_and_summary_privacy(self):
+        (self.root / "private-name").write_bytes(b"123456")
+        self.create()
+        (self.root / "private-name").write_bytes(b"12")
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("verify", self.root, self.manifest, "--format", fmt,
+                                 "--byte-impact", "--summary-only")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertNotIn("private-name", p.stdout + p.stderr)
+                self.assertNotIn(hashlib.sha256(b"123456").hexdigest(), p.stdout)
+                if fmt == "json":
+                    doc = json.loads(p.stdout)
+                    self.assertNotIn("changes", doc)
+                    self.assertEqual(doc["byte_impact"]["net_file_bytes"], -4)
+                else:
+                    self.assertIn("byte_impact_net_file_bytes: -4", p.stdout)
+                    self.assertIn("byte_impact_changed_expected_file_bytes: 6", p.stdout)
+                    self.assertIn("byte_impact_changed_actual_file_bytes: 2", p.stdout)
+
+    def test_byte_impact_composes_with_content_matches_and_defaults(self):
+        (self.root / "private-old").write_bytes(b"payload")
+        self.create()
+        (self.root / "private-old").rename(self.root / "private-new")
+        p = self.run_cli("verify", self.root, self.manifest, "--format", "json",
+                         "--summary-only", "--content-matches", "--byte-impact")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["content_matches"]["unique_pairs"], 1)
+        self.assertEqual(doc["byte_impact"]["affected_expected_file_bytes"], 7)
+        self.assertEqual(doc["byte_impact"]["affected_actual_file_bytes"], 7)
+        self.assertEqual(doc["byte_impact"]["net_file_bytes"], 0)
+        self.assertNotIn("private-", p.stdout + p.stderr)
+        self.assertNotIn("pairs", doc["content_matches"])
+        baseline = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        self.assertEqual(baseline.returncode, 1)
+        self.assertNotIn("byte_impact", json.loads(baseline.stdout))
+
+    def test_byte_impact_historical_pinned_comparison_without_backup_tree(self):
+        (self.root / "private-one").write_bytes(b"12345")
+        self.create()
+        candidate = self.base / "candidate.json"
+        (self.root / "private-one").write_bytes(b"123")
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        (self.root / "private-one").unlink()
+        self.root.rmdir()
+        original = (self.manifest.read_bytes(), candidate.read_bytes())
+        p = self.run_cli("compare-manifests", self.manifest, candidate, "--byte-impact",
+                         "--summary-only", "--format", "json",
+                         "--baseline-sha256", hashlib.sha256(original[0]).hexdigest(),
+                         "--candidate-sha256", hashlib.sha256(original[1]).hexdigest())
+        self.assertEqual(p.returncode, 1, p.stderr)
+        impact = json.loads(p.stdout)["byte_impact"]
+        self.assertEqual(impact["net_file_bytes"], -2)
+        self.assertNotIn("private-one", p.stdout + p.stderr)
+        self.assertEqual((self.manifest.read_bytes(), candidate.read_bytes()), original)
+
+    def test_byte_impact_incomplete_never_emits_partial_metrics(self):
+        self.create()
+        for argv in (
+                ("verify", self.root / "missing", self.manifest),
+                ("compare-manifests", self.manifest, self.base / "missing.json"),
+                ("verify", self.root, self.manifest, "--manifest-sha256", "0" * 64)):
+            with self.subTest(argv=argv):
+                p = self.run_cli(*argv, "--byte-impact", "--format", "json", "--summary-only")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                doc = json.loads(p.stdout)
+                self.assertEqual(doc["status"], "incomplete")
+                self.assertNotIn("byte_impact", doc)
+                self.assertNotIn("counts", doc)
+
+    def test_byte_impact_exact_bounded_integer_totals(self):
+        expected = {"large": {"kind": "file", "size": app.MAX_BYTES, "sha256": "a" * 64}}
+        actual = {"large": {"kind": "file", "size": 0, "sha256": "b" * 64}}
+        impact = app.byte_impact(expected, actual, app.compare(expected, actual))
+        self.assertEqual(impact["expected_file_bytes"], app.MAX_BYTES)
+        self.assertEqual(impact["actual_file_bytes"], 0)
+        self.assertEqual(impact["net_file_bytes"], -app.MAX_BYTES)
+        self.assertEqual(impact["by_category"]["changed"]["expected_file_bytes"], app.MAX_BYTES)
+
     def test_compare_manifests_without_backup_tree(self):
         (self.root / "private.txt").write_text("before")
         self.create()
@@ -476,7 +625,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.7.0")
+        self.assertEqual(result.stdout.strip(), "0.8.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

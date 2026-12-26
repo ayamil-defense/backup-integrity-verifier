@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -282,6 +282,35 @@ def content_matches(expected, actual, changes):
             "ambiguous_content_groups": ambiguous, "pairs": pairs}
 
 
+def byte_impact(expected, actual, changes):
+    """Summarize logical file bytes from complete, validated inventories.
+
+    Each changed path belongs to exactly one primary diff category. Directories
+    and absent rows count as zero bytes; their descendant files are counted at
+    their own paths. No file reads, names, digests or storage estimates are added.
+    """
+    def size(rows, path):
+        row = rows.get(path)
+        return row["size"] if row is not None and row["kind"] == "file" else 0
+
+    by_category = {
+        category: {
+            "expected_file_bytes": sum(size(expected, path) for path in paths),
+            "actual_file_bytes": sum(size(actual, path) for path in paths),
+        } for category, paths in changes.items()
+    }
+    expected_bytes = sum(row["size"] for row in expected.values() if row["kind"] == "file")
+    actual_bytes = sum(row["size"] for row in actual.values() if row["kind"] == "file")
+    return {
+        "expected_file_bytes": expected_bytes,
+        "actual_file_bytes": actual_bytes,
+        "net_file_bytes": actual_bytes - expected_bytes,
+        "affected_expected_file_bytes": sum(row["expected_file_bytes"] for row in by_category.values()),
+        "affected_actual_file_bytes": sum(row["actual_file_bytes"] for row in by_category.values()),
+        "by_category": by_category,
+    }
+
+
 def emit(doc):
     print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
 
@@ -352,6 +381,8 @@ def main(argv=None):
                         help="report totals without listing backup paths")
     verify.add_argument("--content-matches", action="store_true",
                         help="report unique identical-content hints between missing and unexpected files")
+    verify.add_argument("--byte-impact", action="store_true",
+                        help="report logical file-byte totals by difference category")
     compare_manifests = sub.add_parser("compare-manifests",
                                        help="compare two trusted manifest files without reading either backup tree")
     compare_manifests.add_argument("baseline", type=Path)
@@ -365,6 +396,8 @@ def main(argv=None):
                                    help="require the independently stored SHA-256 of the candidate file")
     compare_manifests.add_argument("--content-matches", action="store_true",
                                    help="report identical-content hints from recorded manifest digests")
+    compare_manifests.add_argument("--byte-impact", action="store_true",
+                                   help="report logical file-byte totals from recorded inventories")
     inspect = sub.add_parser("inspect-manifest",
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
     inspect.add_argument("manifest", type=Path)
@@ -410,6 +443,7 @@ def main(argv=None):
         counts = {key: len(value) for key, value in changes.items()}
         clean = not any(counts.values())
         hints = content_matches(before, after, changes) if args.content_matches else None
+        impact = byte_impact(before, after, changes) if args.byte_impact else None
         if hints is not None and args.summary_only:
             del hints["pairs"]
         if args.format == "json":
@@ -419,6 +453,8 @@ def main(argv=None):
                 report["changes"] = changes
             if hints is not None:
                 report["content_matches"] = hints
+            if impact is not None:
+                report["byte_impact"] = impact
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -438,6 +474,13 @@ def main(argv=None):
                 for pair in hints.get("pairs", ()):
                     print(f"content_match: {ascii(pair['missing_path'])} -> "
                           f"{ascii(pair['unexpected_path'])} ({pair['bytes']} bytes)")
+            if impact is not None:
+                for key, value in impact.items():
+                    if key != "by_category":
+                        print(f"byte_impact_{key}: {value}")
+                for category, values in impact["by_category"].items():
+                    for key, value in values.items():
+                        print(f"byte_impact_{category}_{key}: {value}")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)
