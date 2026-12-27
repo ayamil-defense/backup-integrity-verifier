@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Measure byte impact](#measure-byte-impact) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -119,6 +119,35 @@ A hint is reported only for a **nonempty regular file** that is missing from the
 With the flag, JSON adds a `content_matches` object containing `unique_pairs`, `paired_bytes`, and `ambiguous_content_groups`. Detailed mode also includes sorted `pairs` rows with `missing_path`, `unexpected_path`, and `bytes`. The text report prints equivalent totals and candidate path mappings. `--summary-only` removes all paths, including the pairs, and no content hashes are printed. Without the flag, existing reports remain unchanged.
 
 > An identical-content hint is **not proof of a rename, provenance, or a valid restore**. It may be a copied file or coincidental duplicate content. Missing and unexpected paths remain differences (exit 1), even when every missing file has an identical-content hint. The verifier does not move, repair or restore anything. Review privately and verify the expected path after any authorized recovery.
+
+## Diagnose path spelling drift
+
+After restoring to a different operating system or filesystem, a path can differ by letter case or Unicode encoding even when its contents are unchanged. Add `--portable-path-hints` to investigate these differences without changing exact-path verification:
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --portable-path-hints --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --portable-path-hints --summary-only
+```
+
+```powershell
+py -3 .\backup_integrity.py verify RESTORE baseline.json --portable-path-hints --format json
+$LASTEXITCODE
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --portable-path-hints --summary-only
+```
+
+This option compares the existing portable path key (NFC normalization, Unicode case folding, then NFC again) of missing and unexpected **relative paths** only. The validated inventories already prohibit collisions within either tree, so each equivalent key can produce at most one hint. Exact matching is still case- and spelling-sensitive. A parent-directory spelling change can result in separate hints for its directory and descendants.
+
+The JSON report adds a `portable_path_hints` object with `total_pairs`, a `counts` object and, in detailed mode only, sorted `pairs` rows containing `missing_path`, `unexpected_path` and `comparison`. Text reports provide equivalent counts and mappings. Each hint has one of three classifications:
+
+| Comparison | Definition |
+|---|---|
+| `same_record` | Both recorded rows are equal: either both are directories, or both file records have equal size and SHA-256. Equal directory rows do **not** certify subtree contents. |
+| `different_file` | The equivalent paths are both files but their recorded sizes or SHA-256 differ. |
+| `different_kind` | One row is a directory and the other a file. |
+
+The hint is not proof that the underlying OS treats these paths as equivalent, that a rename occurred, or that the backup is correct. Unicode case folding can equate multiple spellings, some of which need not be interchangeable on every filesystem. Missing and unexpected entries remain differences (**exit 1**), and incomplete or invalid input remains exit 2 without partial hints. The tool neither changes paths nor opens any new file to calculate the hints. Historical comparisons use only validated manifest rows.
+
+Add `--summary-only` for a path-free report. The feature never prints normalized keys or digests, and its summary omits both path fields. Counts may still be sensitive. Combine independently with `--content-matches`, `--byte-impact` and trusted manifest pins; these are different diagnostic views, and none changes the comparison or the v1 schema. Without the flag, the report remains unchanged.
 
 ## Measure byte impact
 

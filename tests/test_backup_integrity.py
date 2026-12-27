@@ -294,6 +294,165 @@ class BackupIntegrity(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
         self.assertNotIn("content_matches", json.loads(p.stdout))
 
+    def test_portable_path_hints_case_rename_live_tree(self):
+        (self.root / "Private-Report.txt").write_bytes(b"note")
+        self.create()
+        # A two-step rename works on case-insensitive Windows volumes too.
+        (self.root / "Private-Report.txt").rename(self.root / "intermediate")
+        (self.root / "intermediate").rename(self.root / "private-report.txt")
+        p = self.run_cli("verify", self.root, self.manifest, "--portable-path-hints",
+                         "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["status"], "different")
+        self.assertEqual(doc["counts"], {"missing": 1, "unexpected": 1,
+                                          "changed": 0, "type_changed": 0})
+        self.assertEqual(doc["portable_path_hints"], {
+            "total_pairs": 1,
+            "counts": {"same_record": 1, "different_file": 0, "different_kind": 0},
+            "pairs": [{"missing_path": "Private-Report.txt",
+                       "unexpected_path": "private-report.txt", "comparison": "same_record"}]})
+        self.assertNotIn(hashlib.sha256(b"note").hexdigest(), p.stdout)
+        default = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        self.assertEqual(default.returncode, 1)
+        self.assertNotIn("portable_path_hints", json.loads(default.stdout))
+
+    def test_portable_path_hints_directory_and_nested_paths(self):
+        (self.root / "Archive").mkdir()
+        (self.root / "Archive" / "Note.txt").write_bytes(b"abc")
+        self.create()
+        (self.root / "Archive").rename(self.root / "intermediate")
+        (self.root / "intermediate").rename(self.root / "archive")
+        p = self.run_cli("verify", self.root, self.manifest, "--portable-path-hints",
+                         "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        report = json.loads(p.stdout)["portable_path_hints"]
+        self.assertEqual(report["total_pairs"], 2)
+        self.assertEqual(report["counts"]["same_record"], 2)
+        self.assertEqual(report["pairs"], [
+            {"missing_path": "Archive", "unexpected_path": "archive", "comparison": "same_record"},
+            {"missing_path": "Archive/Note.txt", "unexpected_path": "archive/Note.txt",
+             "comparison": "same_record"}])
+
+    def test_portable_path_hints_unicode_historical_no_tree(self):
+        # Do not depend on filesystem Unicode behavior. Valid manifest rows
+        # model a canonical-equivalence and a Unicode casefold variation.
+        sha = hashlib.sha256(b"x").hexdigest()
+        row = {"kind": "file", "size": 1, "sha256": sha}
+        candidate = self.base / "candidate.json"
+        old = {"Caf\u00e9.txt": row, "Stra\u00dfe.txt": row}
+        new = {"Cafe\u0301.txt": row, "STRASSE.txt": row}
+        self.manifest.write_text(json.dumps({"schema": app.SCHEMA, "entries": old}),
+                                 encoding="ascii")
+        candidate.write_text(json.dumps({"schema": app.SCHEMA, "entries": new}), encoding="ascii")
+        self.root.rmdir()
+        original = (self.manifest.read_bytes(), candidate.read_bytes())
+        p = self.run_cli("compare-manifests", self.manifest, candidate, "--portable-path-hints",
+                         "--format", "json", "--baseline-sha256",
+                         hashlib.sha256(original[0]).hexdigest(), "--candidate-sha256",
+                         hashlib.sha256(original[1]).hexdigest())
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["portable_path_hints"]["counts"],
+                         {"same_record": 2, "different_file": 0, "different_kind": 0})
+        self.assertEqual(doc["portable_path_hints"]["pairs"], [
+            {"missing_path": "Caf\u00e9.txt", "unexpected_path": "Cafe\u0301.txt",
+             "comparison": "same_record"},
+            {"missing_path": "Stra\u00dfe.txt", "unexpected_path": "STRASSE.txt",
+             "comparison": "same_record"}])
+        self.assertEqual((self.manifest.read_bytes(), candidate.read_bytes()), original)
+
+    def test_portable_path_hints_distinguish_content_and_kind(self):
+        def row(payload):
+            return {"kind": "file", "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest()}
+        old = {"A": row(b"before"), "B": {"kind": "directory"}, "C": row(b"old"),
+               "exact-path": {"kind": "directory"}}
+        new = {"a": row(b"after"), "b": row(b"file"), "c": {"kind": "directory"},
+               "exact-path": row(b"new")}
+        hints = app.portable_path_hints(old, new, app.compare(old, new))
+        self.assertEqual(hints["total_pairs"], 3)
+        self.assertEqual(hints["counts"],
+                         {"same_record": 0, "different_file": 1, "different_kind": 2})
+        self.assertEqual([p["comparison"] for p in hints["pairs"]],
+                         ["different_file", "different_kind", "different_kind"])
+        self.assertNotIn("exact-path", str(hints))
+
+    def test_portable_path_hints_unrelated_identical_content_not_paired(self):
+        (self.root / "before").write_bytes(b"identical")
+        self.create()
+        (self.root / "before").rename(self.root / "after")
+        p = self.run_cli("verify", self.root, self.manifest, "--portable-path-hints",
+                         "--content-matches", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["portable_path_hints"]["total_pairs"], 0)
+        self.assertEqual(doc["portable_path_hints"]["pairs"], [])
+        self.assertEqual(doc["content_matches"]["unique_pairs"], 1)
+
+    def test_portable_path_hints_summary_composes_and_hides_paths(self):
+        (self.root / "Private-Name").write_bytes(b"sample")
+        self.create()
+        (self.root / "Private-Name").rename(self.root / "intermediate")
+        (self.root / "intermediate").rename(self.root / "private-name")
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("verify", self.root, self.manifest, "--format", fmt,
+                                 "--summary-only", "--portable-path-hints",
+                                 "--content-matches", "--byte-impact")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertNotIn("private-name", (p.stdout + p.stderr).lower())
+                self.assertNotIn(hashlib.sha256(b"sample").hexdigest(), p.stdout)
+                if fmt == "json":
+                    doc = json.loads(p.stdout)
+                    self.assertNotIn("changes", doc)
+                    self.assertNotIn("pairs", doc["content_matches"])
+                    self.assertEqual(doc["portable_path_hints"], {
+                        "total_pairs": 1, "counts": {"same_record": 1,
+                        "different_file": 0, "different_kind": 0}})
+                    self.assertEqual(doc["byte_impact"]["net_file_bytes"], 0)
+                else:
+                    self.assertIn("portable_path_hints_total_pairs: 1", p.stdout)
+                    self.assertIn("portable_path_hints_same_record: 1", p.stdout)
+                    self.assertNotIn("portable_path_hint:", p.stdout)
+
+    def test_portable_path_hints_clean_and_incomplete(self):
+        (self.root / "unchanged").write_bytes(b"x")
+        self.create()
+        p = self.run_cli("verify", self.root, self.manifest, "--portable-path-hints",
+                         "--format", "json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["portable_path_hints"], {
+            "total_pairs": 0, "counts": {"same_record": 0, "different_file": 0,
+            "different_kind": 0}, "pairs": []})
+        p = self.run_cli("verify", self.root, self.manifest, "--portable-path-hints",
+                         "--manifest-sha256", "0" * 64, "--format", "json")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertNotIn("portable_path_hints", json.loads(p.stdout))
+
+    def test_portable_path_hints_reject_colliding_manifest(self):
+        candidate = self.base / "candidate.json"
+        self.create()
+        candidate.write_text(json.dumps({"schema": app.SCHEMA, "entries": {
+            "Private": {"kind": "directory"}, "private": {"kind": "directory"}}}), encoding="ascii")
+        p = self.run_cli("compare-manifests", self.manifest, candidate, "--portable-path-hints",
+                         "--format", "json", "--summary-only")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["status"], "incomplete")
+        self.assertNotIn("portable_path_hints", doc)
+        self.assertNotIn("Private", p.stdout + p.stderr)
+
+    def test_portable_path_hints_bounded_deterministic(self):
+        row = {"kind": "directory"}
+        before = {f"OLD-{i:04d}": row for i in reversed(range(1000))}
+        after = {f"old-{i:04d}": row for i in range(1000)}
+        hints = app.portable_path_hints(before, after, app.compare(before, after))
+        self.assertEqual(hints["total_pairs"], 1000)
+        self.assertEqual(hints["counts"]["same_record"], 1000)
+        self.assertEqual(hints["pairs"][0]["missing_path"], "OLD-0000")
+        self.assertEqual(hints["pairs"][-1]["unexpected_path"], "old-0999")
+
     def test_byte_impact_all_categories_and_nested_type_changes(self):
         (self.root / "private-dir").mkdir()
         (self.root / "private-dir" / "child").write_bytes(b"abc")
@@ -625,7 +784,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.8.0")
+        self.assertEqual(result.stdout.strip(), "0.9.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

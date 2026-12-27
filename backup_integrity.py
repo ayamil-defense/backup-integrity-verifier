@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -282,6 +282,36 @@ def content_matches(expected, actual, changes):
             "ambiguous_content_groups": ambiguous, "pairs": pairs}
 
 
+def portable_path_hints(expected, actual, changes):
+    """Pair different exact paths that share the existing portable path key.
+
+    Validated inventories reject case/Unicode-normalization collisions within
+    each tree. Across trees, equivalent keys can help investigate restore name
+    drift. The pairs are hints only; the exact-path comparison stays unchanged.
+    No paths are resolved, content reread, or normalized keys disclosed.
+    """
+    unexpected_by_key = {portable(path): path for path in changes["unexpected"]}
+    counts = {"same_record": 0, "different_file": 0, "different_kind": 0}
+    pairs = []
+    for missing in changes["missing"]:
+        # Lookup only in the already validated candidate inventory.
+        unexpected = unexpected_by_key.get(portable(missing))
+        if unexpected is None:
+            continue
+        before, after = expected[missing], actual[unexpected]
+        if before["kind"] != after["kind"]:
+            comparison = "different_kind"
+        elif before == after:
+            comparison = "same_record"
+        else:
+            comparison = "different_file"
+        counts[comparison] += 1
+        pairs.append({"missing_path": missing, "unexpected_path": unexpected,
+                      "comparison": comparison})
+    pairs.sort(key=lambda pair: (pair["missing_path"], pair["unexpected_path"]))
+    return {"total_pairs": len(pairs), "counts": counts, "pairs": pairs}
+
+
 def byte_impact(expected, actual, changes):
     """Summarize logical file bytes from complete, validated inventories.
 
@@ -383,6 +413,8 @@ def main(argv=None):
                         help="report unique identical-content hints between missing and unexpected files")
     verify.add_argument("--byte-impact", action="store_true",
                         help="report logical file-byte totals by difference category")
+    verify.add_argument("--portable-path-hints", action="store_true",
+                        help="report exact path drift under portable case/Unicode comparison")
     compare_manifests = sub.add_parser("compare-manifests",
                                        help="compare two trusted manifest files without reading either backup tree")
     compare_manifests.add_argument("baseline", type=Path)
@@ -398,6 +430,8 @@ def main(argv=None):
                                    help="report identical-content hints from recorded manifest digests")
     compare_manifests.add_argument("--byte-impact", action="store_true",
                                    help="report logical file-byte totals from recorded inventories")
+    compare_manifests.add_argument("--portable-path-hints", action="store_true",
+                                   help="report portable path hints from recorded inventories")
     inspect = sub.add_parser("inspect-manifest",
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
     inspect.add_argument("manifest", type=Path)
@@ -444,6 +478,9 @@ def main(argv=None):
         clean = not any(counts.values())
         hints = content_matches(before, after, changes) if args.content_matches else None
         impact = byte_impact(before, after, changes) if args.byte_impact else None
+        portable_hints = portable_path_hints(before, after, changes) if args.portable_path_hints else None
+        if portable_hints is not None and args.summary_only:
+            del portable_hints["pairs"]
         if hints is not None and args.summary_only:
             del hints["pairs"]
         if args.format == "json":
@@ -455,6 +492,8 @@ def main(argv=None):
                 report["content_matches"] = hints
             if impact is not None:
                 report["byte_impact"] = impact
+            if portable_hints is not None:
+                report["portable_path_hints"] = portable_hints
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -481,6 +520,13 @@ def main(argv=None):
                 for category, values in impact["by_category"].items():
                     for key, value in values.items():
                         print(f"byte_impact_{category}_{key}: {value}")
+            if portable_hints is not None:
+                print(f"portable_path_hints_total_pairs: {portable_hints['total_pairs']}")
+                for key, count in portable_hints["counts"].items():
+                    print(f"portable_path_hints_{key}: {count}")
+                for pair in portable_hints.get("pairs", ()):
+                    print(f"portable_path_hint: {ascii(pair['missing_path'])} -> "
+                          f"{ascii(pair['unexpected_path'])} ({pair['comparison']})")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)

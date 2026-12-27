@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 · 2026-12-27
+
+- Add optional `--portable-path-hints` to diagnose case-fold and Unicode-normalization-equivalent missing/unexpected paths in verified restores and historical inventories.
+- Classify equal recorded rows, differing file records and differing entry kinds without new reads or changing exact-path comparisons. Preserve v1, exit codes, default output, summary privacy and fail-closed incomplete behavior.
+- Add nine synthetic regressions for case-only and nested moves, Unicode historical comparisons, classification, unrelated content, summary composition, incomplete/colliding inputs and bounded deterministic pairing.
+
 ## 0.8.0 · 2026-12-26
 
 - Add optional `--byte-impact` on restore and historical manifest comparisons, reporting logical file-byte totals, signed net delta, affected bytes and per-category expected/actual sizes.
