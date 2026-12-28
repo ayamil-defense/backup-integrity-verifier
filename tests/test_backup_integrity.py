@@ -294,6 +294,206 @@ class BackupIntegrity(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout)["status"], "incomplete")
         self.assertNotIn("content_matches", json.loads(p.stdout))
 
+    def test_subtree_impact_nested_type_changes_and_root_files(self):
+        archive, swap = self.root / "Archive", self.root / "Swap"
+        archive.mkdir()
+        swap.mkdir()
+        (archive / "a.bin").write_bytes(b"12345")
+        (archive / "b.bin").write_bytes(b"123")
+        (swap / "child").write_bytes(b"123456")
+        (self.root / "OldRoot").write_bytes(b"12")
+        self.create()
+        (archive / "a.bin").unlink()
+        (archive / "b.bin").write_bytes(b"12")
+        (archive / "c.bin").write_bytes(b"1234")
+        (swap / "child").unlink()
+        swap.rmdir()
+        swap.write_bytes(b"1234567")
+        (self.root / "OldRoot").unlink()
+        (self.root / "NewRoot").write_bytes(b"x")
+        (self.root / "Zero").mkdir()
+        p = self.run_cli("verify", self.root, self.manifest, "--subtree-impact",
+                         "--format", "json", "--byte-impact")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["counts"], {"missing": 3, "unexpected": 3,
+                                          "changed": 1, "type_changed": 1})
+        impact = doc["subtree_impact"]
+        self.assertEqual(impact["total_groups"], 5)
+        self.assertEqual(impact["affected_entries"], 8)
+        self.assertEqual(impact["affected_expected_file_bytes"], 16)
+        self.assertEqual(impact["affected_actual_file_bytes"], 14)
+        self.assertEqual(impact["affected_expected_file_bytes"],
+                         doc["byte_impact"]["affected_expected_file_bytes"])
+        self.assertEqual(impact["affected_actual_file_bytes"],
+                         doc["byte_impact"]["affected_actual_file_bytes"])
+        groups = impact["groups"]
+        self.assertEqual([g["path_prefix"] for g in groups],
+                         ["Archive", "Swap", "OldRoot", "NewRoot", "Zero"])
+        self.assertEqual(groups[0], {
+            "path_prefix": "Archive",
+            "counts": {"missing": 1, "unexpected": 1, "changed": 1, "type_changed": 0},
+            "affected_entries": 3, "affected_expected_file_bytes": 8,
+            "affected_actual_file_bytes": 6})
+        self.assertEqual(groups[1], {
+            "path_prefix": "Swap",
+            "counts": {"missing": 1, "unexpected": 0, "changed": 0, "type_changed": 1},
+            "affected_entries": 2, "affected_expected_file_bytes": 6,
+            "affected_actual_file_bytes": 7})
+
+    def test_subtree_impact_limit_does_not_truncate_primary_comparison(self):
+        for name, data in (("Largest", b"123456"), ("Middle", b"123"), ("Tiny", b"x")):
+            (self.root / name).write_bytes(data)
+        self.create()
+        for path in self.root.iterdir():
+            path.unlink()
+        p = self.run_cli("verify", self.root, self.manifest, "--subtree-impact",
+                         "--subtree-limit", "2", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        impact = doc["subtree_impact"]
+        self.assertEqual(doc["changes"]["missing"], ["Largest", "Middle", "Tiny"])
+        self.assertEqual(impact["listed_groups"], 2)
+        self.assertEqual(impact["unlisted_groups"], 1)
+        self.assertEqual(impact["total_groups"], 3)
+        self.assertEqual(impact["affected_entries"], 3)
+        self.assertEqual(impact["affected_expected_file_bytes"], 10)
+        self.assertEqual([g["path_prefix"] for g in impact["groups"]],
+                         ["Largest", "Middle"])
+
+    def test_subtree_impact_ties_rank_deterministically(self):
+        def file_row(n, sha="a"):
+            return {"kind": "file", "size": n, "sha256": sha * 64}
+        directory = {"kind": "directory"}
+        # Root-level exact prefixes remain distinct; no normalization or
+        # case-merging is done across the two validated inventories.
+        expected = {"old-alpha": file_row(2), "b": file_row(2), "c": file_row(2),
+                    "d": directory, "d/note": file_row(2), "e": file_row(2),
+                    "f": directory, "f/old": file_row(2), "Path": file_row(1)}
+        actual = {"old-alpha": file_row(3, "b"), "b": file_row(1, "b"),
+                  "c": file_row(1, "b"), "e": file_row(1, "b"),
+                  "f": directory, "f/new": file_row(1), "path": file_row(1)}
+        report = app.subtree_impact(expected, actual, app.compare(expected, actual))
+        self.assertEqual([x["path_prefix"] for x in report["groups"]],
+                         ["old-alpha", "f", "b", "c", "e", "d", "Path", "path"])
+        self.assertEqual(report["total_groups"], 8)
+
+    def test_subtree_impact_summary_privacy_composes(self):
+        (self.root / "Private-Folder").mkdir()
+        (self.root / "Private-Folder" / "private-file").write_bytes(b"payload")
+        self.create()
+        (self.root / "Private-Folder").rename(self.root / "intermediate")
+        (self.root / "intermediate").rename(self.root / "private-folder")
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("verify", self.root, self.manifest, "--subtree-impact",
+                                 "--summary-only", "--portable-path-hints", "--content-matches",
+                                 "--byte-impact", "--format", fmt)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertNotIn("private-", (p.stdout + p.stderr).lower())
+                self.assertNotIn(hashlib.sha256(b"payload").hexdigest(), p.stdout)
+                if fmt == "json":
+                    doc = json.loads(p.stdout)
+                    self.assertNotIn("changes", doc)
+                    self.assertNotIn("groups", doc["subtree_impact"])
+                    self.assertNotIn("pairs", doc["portable_path_hints"])
+                    self.assertNotIn("pairs", doc["content_matches"])
+                    self.assertEqual(doc["subtree_impact"]["total_groups"], 2)
+                    self.assertEqual(doc["subtree_impact"]["affected_entries"], 4)
+                    self.assertEqual(doc["subtree_impact"]["listed_groups"], 0)
+                    self.assertEqual(doc["subtree_impact"]["unlisted_groups"], 2)
+                else:
+                    self.assertIn("subtree_impact_total_groups: 2", p.stdout)
+                    self.assertIn("subtree_impact_affected_entries: 4", p.stdout)
+                    self.assertNotIn("subtree_group:", p.stdout)
+
+    def test_subtree_impact_historical_pinned_no_tree(self):
+        (self.root / "Folder").mkdir()
+        (self.root / "Folder" / "note").write_bytes(b"old")
+        self.create()
+        candidate = self.base / "candidate.json"
+        (self.root / "Folder" / "note").write_bytes(b"new!")
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        (self.root / "Folder" / "note").unlink()
+        (self.root / "Folder").rmdir()
+        self.root.rmdir()
+        original = (self.manifest.read_bytes(), candidate.read_bytes())
+        p = self.run_cli("compare-manifests", self.manifest, candidate, "--subtree-impact",
+                         "--format", "text", "--baseline-sha256",
+                         hashlib.sha256(original[0]).hexdigest(), "--candidate-sha256",
+                         hashlib.sha256(original[1]).hexdigest())
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("subtree_impact_total_groups: 1", p.stdout)
+        self.assertIn("subtree_group: 'Folder' (entries=1, expected_bytes=3, actual_bytes=4;",
+                      p.stdout)
+        self.assertEqual((self.manifest.read_bytes(), candidate.read_bytes()), original)
+
+    def test_subtree_impact_clean_and_zero_byte_drift(self):
+        self.create()
+        p = self.run_cli("verify", self.root, self.manifest, "--subtree-impact",
+                         "--format", "json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["subtree_impact"], {
+            "total_groups": 0, "affected_entries": 0, "affected_expected_file_bytes": 0,
+            "affected_actual_file_bytes": 0, "listed_groups": 0, "unlisted_groups": 0,
+            "groups": []})
+        (self.root / "Empty").mkdir()
+        p = self.run_cli("verify", self.root, self.manifest, "--subtree-impact",
+                         "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        impact = json.loads(p.stdout)["subtree_impact"]
+        self.assertEqual(impact["total_groups"], 1)
+        self.assertEqual(impact["affected_entries"], 1)
+        self.assertEqual(impact["affected_actual_file_bytes"], 0)
+        default = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        self.assertEqual(default.returncode, 1)
+        self.assertNotIn("subtree_impact", json.loads(default.stdout))
+
+    def test_subtree_impact_limit_invalid_before_inventory(self):
+        # Missing baseline/root would give a different result if the utility
+        # attempted any read before argument validation.
+        for flags, reason in (
+                (("--subtree-limit", "5"), "requires --subtree-impact"),
+                (("--subtree-impact", "--subtree-limit", "0"), "between 1 and 100"),
+                (("--subtree-impact", "--subtree-limit", "101"), "between 1 and 100")):
+            with self.subTest(flags=flags):
+                p = self.run_cli("verify", self.root / "missing", self.manifest,
+                                 "--format", "json", *flags)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                doc = json.loads(p.stdout)
+                self.assertIn(reason, doc["reason"])
+                self.assertNotIn("subtree_impact", doc)
+
+    def test_subtree_impact_incomplete_no_partial_metrics(self):
+        self.create()
+        for argv in (("verify", self.root / "unavailable", self.manifest),
+                     ("verify", self.root, self.manifest, "--manifest-sha256", "0" * 64),
+                     ("compare-manifests", self.manifest, self.base / "missing.json")):
+            with self.subTest(argv=argv):
+                p = self.run_cli(*argv, "--subtree-impact", "--format", "json", "--summary-only")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                doc = json.loads(p.stdout)
+                self.assertEqual(doc["status"], "incomplete")
+                self.assertNotIn("subtree_impact", doc)
+                self.assertNotIn("counts", doc)
+
+    def test_subtree_impact_bounded_default_and_full_totals(self):
+        rows = {f"entry-{i:04d}": {"kind": "file", "size": i, "sha256": "a" * 64}
+                for i in reversed(range(1000))}
+        changes = app.compare(rows, {})
+        impact = app.subtree_impact(rows, {}, changes)
+        self.assertEqual(impact["total_groups"], 1000)
+        self.assertEqual(impact["affected_entries"], 1000)
+        self.assertEqual(impact["affected_expected_file_bytes"], sum(range(1000)))
+        self.assertEqual(impact["listed_groups"], 10)
+        self.assertEqual(impact["unlisted_groups"], 990)
+        self.assertEqual([g["path_prefix"] for g in impact["groups"]],
+                         [f"entry-{i:04d}" for i in range(999, 989, -1)])
+        full = app.subtree_impact(rows, {}, changes, limit=100)
+        self.assertEqual(len(full["groups"]), 100)
+        with self.assertRaisesRegex(ValueError, "between 1 and 100"):
+            app.subtree_impact(rows, {}, changes, limit=101)
+
     def test_portable_path_hints_case_rename_live_tree(self):
         (self.root / "Private-Report.txt").write_bytes(b"note")
         self.create()
@@ -784,7 +984,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.9.0")
+        self.assertEqual(result.stdout.strip(), "0.10.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

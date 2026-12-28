@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,11 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
+DEFAULT_SUBTREE_LIMIT, MAX_SUBTREE_LIMIT = 10, 100
 RESERVED = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])", re.I)
 INVALID = set(chr(92) + ':<>|?*"')
 
@@ -341,6 +343,56 @@ def byte_impact(expected, actual, changes):
     }
 
 
+def subtree_impact(expected, actual, changes, *, limit=DEFAULT_SUBTREE_LIMIT, summary_only=False):
+    """Group complete differences by the first exact relative path component.
+
+    Compact accumulators hold the four primary counts, expected affected bytes
+    and actual affected bytes. Each differing path is visited once, and a
+    directory contributes no bytes beyond its independently counted children.
+    Do not resolve path prefixes or open any files to produce this report.
+    """
+    if type(limit) is not int or not 1 <= limit <= MAX_SUBTREE_LIMIT:
+        raise ValueError("subtree detail limit must be between 1 and 100")
+    categories = ("missing", "unexpected", "changed", "type_changed")
+    grouped = {}
+
+    def size(rows, path):
+        row = rows.get(path)
+        return row["size"] if row is not None and row["kind"] == "file" else 0
+
+    for index, category in enumerate(categories):
+        for path in changes[category]:
+            prefix = path.partition("/")[0]
+            values = grouped.setdefault(prefix, [0, 0, 0, 0, 0, 0])
+            values[index] += 1
+            values[4] += size(expected, path)
+            values[5] += size(actual, path)
+
+    def rank(item):
+        prefix, values = item
+        # Larger affected expected bytes first; candidate bytes and counts
+        # break ties. Exact prefix ordering makes output deterministic.
+        return (-values[4], -values[5], -sum(values[:4]), prefix)
+
+    listed = [] if summary_only else heapq.nsmallest(limit, grouped.items(), key=rank)
+    result = {
+        "total_groups": len(grouped),
+        "affected_entries": sum(sum(values[:4]) for values in grouped.values()),
+        "affected_expected_file_bytes": sum(values[4] for values in grouped.values()),
+        "affected_actual_file_bytes": sum(values[5] for values in grouped.values()),
+        "listed_groups": len(listed),
+        "unlisted_groups": len(grouped) - len(listed),
+    }
+    if not summary_only:
+        result["groups"] = [
+            {"path_prefix": prefix, "counts": dict(zip(categories, values[:4])),
+             "affected_entries": sum(values[:4]),
+             "affected_expected_file_bytes": values[4],
+             "affected_actual_file_bytes": values[5]} for prefix, values in listed
+        ]
+    return result
+
+
 def emit(doc):
     print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
 
@@ -415,6 +467,10 @@ def main(argv=None):
                         help="report logical file-byte totals by difference category")
     verify.add_argument("--portable-path-hints", action="store_true",
                         help="report exact path drift under portable case/Unicode comparison")
+    verify.add_argument("--subtree-impact", action="store_true",
+                        help="rank affected top-level path groups by logical byte impact")
+    verify.add_argument("--subtree-limit", type=int, metavar="N",
+                        help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
     compare_manifests = sub.add_parser("compare-manifests",
                                        help="compare two trusted manifest files without reading either backup tree")
     compare_manifests.add_argument("baseline", type=Path)
@@ -432,6 +488,10 @@ def main(argv=None):
                                    help="report logical file-byte totals from recorded inventories")
     compare_manifests.add_argument("--portable-path-hints", action="store_true",
                                    help="report portable path hints from recorded inventories")
+    compare_manifests.add_argument("--subtree-impact", action="store_true",
+                                   help="rank affected path groups from recorded inventories")
+    compare_manifests.add_argument("--subtree-limit", type=int, metavar="N",
+                                   help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
     inspect = sub.add_parser("inspect-manifest",
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
     inspect.add_argument("manifest", type=Path)
@@ -464,6 +524,11 @@ def main(argv=None):
                     if key != "status":
                         print(f"{key}: {value}")
             return 0
+        if args.subtree_limit is not None:
+            if not args.subtree_impact:
+                raise ValueError("--subtree-limit requires --subtree-impact")
+            if not 1 <= args.subtree_limit <= MAX_SUBTREE_LIMIT:
+                raise ValueError("subtree detail limit must be between 1 and 100")
         if args.command == "compare-manifests":
             before = load_manifest(args.baseline, args.baseline_sha256)
             after = load_manifest(args.candidate, args.candidate_sha256)
@@ -479,6 +544,11 @@ def main(argv=None):
         hints = content_matches(before, after, changes) if args.content_matches else None
         impact = byte_impact(before, after, changes) if args.byte_impact else None
         portable_hints = portable_path_hints(before, after, changes) if args.portable_path_hints else None
+        subtree = subtree_impact(
+            before, after, changes,
+            limit=args.subtree_limit if args.subtree_limit is not None else DEFAULT_SUBTREE_LIMIT,
+            summary_only=args.summary_only,
+        ) if args.subtree_impact else None
         if portable_hints is not None and args.summary_only:
             del portable_hints["pairs"]
         if hints is not None and args.summary_only:
@@ -494,6 +564,8 @@ def main(argv=None):
                 report["byte_impact"] = impact
             if portable_hints is not None:
                 report["portable_path_hints"] = portable_hints
+            if subtree is not None:
+                report["subtree_impact"] = subtree
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -527,6 +599,16 @@ def main(argv=None):
                 for pair in portable_hints.get("pairs", ()):
                     print(f"portable_path_hint: {ascii(pair['missing_path'])} -> "
                           f"{ascii(pair['unexpected_path'])} ({pair['comparison']})")
+            if subtree is not None:
+                for key, value in subtree.items():
+                    if key != "groups":
+                        print(f"subtree_impact_{key}: {value}")
+                for group in subtree.get("groups", ()):
+                    counts_text = ", ".join(f"{key}={value}" for key, value in group["counts"].items())
+                    print(f"subtree_group: {ascii(group['path_prefix'])} "
+                          f"(entries={group['affected_entries']}, "
+                          f"expected_bytes={group['affected_expected_file_bytes']}, "
+                          f"actual_bytes={group['affected_actual_file_bytes']}; {counts_text})")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)

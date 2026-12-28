@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0 · 2026-12-28
+
+- Add optional `--subtree-impact` on restore and historical manifest comparisons to group exact path differences by first relative component and rank affected logical bytes and entry counts.
+- Bound the auxiliary detail list with `--subtree-limit` (1–100, default 10) while preserving full comparison and all-group totals. Summary mode hides all prefixes; no additional reads, traversal, remediation, schema or exit-code changes.
+- Add nine synthetic regression tests for nested type transitions, root entries, ranking/limits, privacy/flag composition, pinned historical comparisons, zero-byte and incomplete checks, argument validation and bounded totals.
+
 ## 0.9.0 · 2026-12-27
 
 - Add optional `--portable-path-hints` to diagnose case-fold and Unicode-normalization-equivalent missing/unexpected paths in verified restores and historical inventories.

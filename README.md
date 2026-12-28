@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -178,6 +178,36 @@ JSON adds a `byte_impact` object. Text emits equivalent fields with a `byte_impa
 Absent paths, directories and empty files contribute zero bytes; descendant files under a missing, added or type-changed directory are each counted at their own paths, without double-counting. A same-size content change still counts as affected; directory-only drift may have zero byte impact and still exits 1. The new fields never contain paths or hashes, but **use `--summary-only`** to also remove paths from the primary report. Totals can reveal sensitive backup sizes; review before sharing. The flag composes with `--content-matches` and digest pins without changing their behavior. It is absent by default and no byte-impact metrics are emitted on an incomplete check (exit 2).
 
 These are recorded logical file sizes, not allocated disk space, transfer volume, recoverable bytes, severity scores or a promise of repair cost. A zero net delta does not imply a match. The tool does not reread files, access another backup tree, repair anything or change the v1 schema to obtain these totals. For a historical comparison, totals describe the two validated manifests, not a current filesystem.
+
+## Prioritize affected path groups
+
+A large restore report can contain many nested differences. Add `--subtree-impact` to group the existing exact-path differences by their **first relative path component** and rank the groups by affected logical bytes:
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --subtree-impact --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --subtree-impact --subtree-limit 5
+python3 backup_integrity.py verify RESTORE baseline.json --subtree-impact --summary-only --format json
+```
+
+```powershell
+py -3 .\backup_integrity.py verify RESTORE baseline.json --subtree-impact --format json
+$LASTEXITCODE
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --subtree-impact --subtree-limit 5
+```
+
+For example, `Archive` and `Archive/notes.txt` belong to the same exact prefix group; a root-level file is its own group. Case/Unicode spelling differences across inventories remain separate groups. Each differing path contributes once to a primary category; directories add zero logical bytes and their differing descendant files add their own respective bytes. Ranking uses affected expected logical bytes (largest first), then affected candidate bytes, then affected entry count, then exact prefix in sorted order. This is a navigation aid, not a severity, recovery-cost or storage-allocation ranking.
+
+JSON adds `subtree_impact` with the following fields; text emits equivalent counts and optional group listings:
+
+| Field | Meaning |
+|---|---|
+| `total_groups` | Number of affected first-component prefixes across the **complete** comparison. |
+| `affected_entries` | Total number of primary differing paths (all groups). |
+| `affected_expected_file_bytes` / `affected_actual_file_bytes` | Logical bytes recorded at all differing expected/candidate file paths. |
+| `listed_groups` / `unlisted_groups` | Number of prefixes included in the optional ranked group list and omitted from it. |
+| `groups` | Detailed ranked rows with exact `path_prefix`, counts per primary category, `affected_entries` and affected expected/actual logical file bytes. Includes at most ten by default, or one to 100 with `--subtree-limit N`. |
+
+The limit only bounds the **auxiliary group list**; the original detailed comparison remains complete, including its paths. All aggregate totals include unlisted groups. Add `--summary-only` to omit both the primary paths and group list (and optional hint paths); `listed_groups` becomes zero and `unlisted_groups` equals `total_groups`. Even path-free counts and sizes may be sensitive. This flag does not open new files or use group names as filesystem traversal, and output contains no digests. `--subtree-limit` requires `--subtree-impact` and accepts integer 1–100; invalid configuration returns exit 2 before reading either inventory. No partial group report is emitted on incomplete input. The feature works alongside the other optional reports and trusted manifest pins; it does not alter the v1 schema, default behavior or exit status. Historical comparisons describe recorded inventories only.
 
 ## Pin trusted manifest bytes
 
