@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -208,6 +208,33 @@ JSON adds `subtree_impact` with the following fields; text emits equivalent coun
 | `groups` | Detailed ranked rows with exact `path_prefix`, counts per primary category, `affected_entries` and affected expected/actual logical file bytes. Includes at most ten by default, or one to 100 with `--subtree-limit N`. |
 
 The limit only bounds the **auxiliary group list**; the original detailed comparison remains complete, including its paths. All aggregate totals include unlisted groups. Add `--summary-only` to omit both the primary paths and group list (and optional hint paths); `listed_groups` becomes zero and `unlisted_groups` equals `total_groups`. Even path-free counts and sizes may be sensitive. This flag does not open new files or use group names as filesystem traversal, and output contains no digests. `--subtree-limit` requires `--subtree-impact` and accepts integer 1–100; invalid configuration returns exit 2 before reading either inventory. No partial group report is emitted on incomplete input. The feature works alongside the other optional reports and trusted manifest pins; it does not alter the v1 schema, default behavior or exit status. Historical comparisons describe recorded inventories only.
+
+## Measure exact-match coverage
+
+Use `--match-coverage` to measure how much of each complete inventory has an exactly equal record at the same relative path. A candidate may retain every expected record but contain additional entries, or lose part of the baseline without adding anything. Separate denominators expose both situations without replacing the full comparison.
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --match-coverage --summary-only --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --match-coverage --byte-impact
+```
+
+```powershell
+py -3 .\backup_integrity.py verify RESTORE baseline.json --match-coverage --summary-only --format json
+$LASTEXITCODE
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --match-coverage --byte-impact
+```
+
+JSON adds `match_coverage` with `expected` (baseline) and `actual` (candidate) objects. Each has three groups:
+
+| Group | Meaning |
+|---|---|
+| `total` | All validated records on that side. |
+| `matched` | Equal records at the exact same relative path in both inventories. |
+| `unmatched` | Total minus matched for that side. |
+
+Every group contains `entries`, `files`, `directories` and `file_bytes` (recorded logical regular-file bytes). A file must have the same path, kind, size and SHA-256, including empty files; renamed or case/Unicode-equivalent names are not exact matches. A directory only matches by path and kind; its descendants are assessed individually. For example, if two of three baseline files match but the candidate also contains a new file, the matching file count is two on both sides and the total file count may differ. An empty inventory produces zero counts, not a perfect coverage percentage. Text emits equivalent labeled counts.
+
+This aggregate report adds no paths, digests or file reads. Use `--summary-only` to suppress paths from the ordinary comparison and other optional reports. Totals may still be sensitive. It composes with trusted manifest pins and other optional reports. Historical comparisons only describe recorded inventories, not current files. The feature does not assert recoverability, repair cost, allocated storage, application consistency or directory-tree completeness; the standard exit codes remain authoritative. Incomplete input emits no partial coverage metrics.
 
 ## Pin trusted manifest bytes
 

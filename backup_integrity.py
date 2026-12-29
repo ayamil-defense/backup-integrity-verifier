@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -393,6 +393,36 @@ def subtree_impact(expected, actual, changes, *, limit=DEFAULT_SUBTREE_LIMIT, su
     return result
 
 
+def match_coverage(expected, actual):
+    """Report aggregate exact-record coverage against both inventory denominators.
+
+    Files match only by exact path, kind, size and SHA-256; directories match
+    by exact path and kind, not by whether their children match. No reads,
+    names, content, hashes or estimates of recoverability enter the report.
+    """
+    sides = {"expected": expected, "actual": actual}
+    report = {}
+    for label, rows in sides.items():
+        total = {"entries": len(rows), "files": 0, "directories": 0, "file_bytes": 0}
+        matched = dict.fromkeys(total, 0)
+        other = sides["actual" if label == "expected" else "expected"]
+        for path, row in rows.items():
+            kind = "files" if row["kind"] == "file" else "directories"
+            size = row.get("size", 0)
+            total[kind] += 1
+            total["file_bytes"] += size
+            if other.get(path) == row:
+                matched["entries"] += 1
+                matched[kind] += 1
+                matched["file_bytes"] += size
+        report[label] = {
+            "total": total,
+            "matched": matched,
+            "unmatched": {key: total[key] - matched[key] for key in total},
+        }
+    return report
+
+
 def emit(doc):
     print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
 
@@ -471,6 +501,8 @@ def main(argv=None):
                         help="rank affected top-level path groups by logical byte impact")
     verify.add_argument("--subtree-limit", type=int, metavar="N",
                         help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
+    verify.add_argument("--match-coverage", action="store_true",
+                        help="report exact-match coverage against both inventory totals")
     compare_manifests = sub.add_parser("compare-manifests",
                                        help="compare two trusted manifest files without reading either backup tree")
     compare_manifests.add_argument("baseline", type=Path)
@@ -492,6 +524,8 @@ def main(argv=None):
                                    help="rank affected path groups from recorded inventories")
     compare_manifests.add_argument("--subtree-limit", type=int, metavar="N",
                                    help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
+    compare_manifests.add_argument("--match-coverage", action="store_true",
+                                   help="report exact-match coverage from recorded inventories")
     inspect = sub.add_parser("inspect-manifest",
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
     inspect.add_argument("manifest", type=Path)
@@ -549,6 +583,7 @@ def main(argv=None):
             limit=args.subtree_limit if args.subtree_limit is not None else DEFAULT_SUBTREE_LIMIT,
             summary_only=args.summary_only,
         ) if args.subtree_impact else None
+        coverage = match_coverage(before, after) if args.match_coverage else None
         if portable_hints is not None and args.summary_only:
             del portable_hints["pairs"]
         if hints is not None and args.summary_only:
@@ -566,6 +601,8 @@ def main(argv=None):
                 report["portable_path_hints"] = portable_hints
             if subtree is not None:
                 report["subtree_impact"] = subtree
+            if coverage is not None:
+                report["match_coverage"] = coverage
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -609,6 +646,11 @@ def main(argv=None):
                           f"(entries={group['affected_entries']}, "
                           f"expected_bytes={group['affected_expected_file_bytes']}, "
                           f"actual_bytes={group['affected_actual_file_bytes']}; {counts_text})")
+            if coverage is not None:
+                for side, groups in coverage.items():
+                    for group, totals in groups.items():
+                        for key, value in totals.items():
+                            print(f"match_coverage_{side}_{group}_{key}: {value}")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)

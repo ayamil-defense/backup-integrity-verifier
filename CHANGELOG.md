@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0 · 2026-12-29
+
+- Add opt-in `--match-coverage` to both comparison commands, reporting separate expected and actual inventory totals, exact matches and unmatched entries, files, directories and logical file bytes.
+- Preserve existing schema, default output and exit status; no added reads, paths, digests, percentage guesses or incomplete metrics. Works with summary-only, digest pins and byte-impact.
+- Add six synthetic regression tests for mixed-kind drift, empty inventories, asymmetric zero-byte denominators, pinned historical privacy, incomplete input and exact-path/digest identity.
+
 ## 0.10.0 · 2026-12-28
 
 - Add optional `--subtree-impact` on restore and historical manifest comparisons to group exact path differences by first relative component and rank affected logical bytes and entry counts.

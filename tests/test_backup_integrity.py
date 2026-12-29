@@ -36,6 +36,128 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_match_coverage_live_mixed_types_and_bytes(self):
+        folder = self.root / "Folder"
+        folder.mkdir()
+        (folder / "empty").touch()
+        (folder / "keep").write_bytes(b"abc")
+        (self.root / "gone").write_bytes(b"xy")
+        (self.root / "changed").write_bytes(b"old!")
+        swap = self.root / "swap"
+        swap.mkdir()
+        (swap / "child").write_bytes(b"x")
+        self.create()
+        (self.root / "gone").unlink()
+        (self.root / "changed").write_bytes(b"new!!")
+        (swap / "child").unlink()
+        swap.rmdir()
+        swap.write_bytes(b"123456")
+        (self.root / "new").mkdir()
+        (self.root / "new" / "child").write_bytes(b"1234567")
+        p = self.run_cli("verify", self.root, self.manifest,
+                         "--match-coverage", "--byte-impact", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["counts"], {"missing": 2, "unexpected": 2,
+                                         "changed": 1, "type_changed": 1})
+        coverage = doc["match_coverage"]
+        matched = {"entries": 3, "files": 2, "directories": 1, "file_bytes": 3}
+        self.assertEqual(coverage, {
+            "expected": {"total": {"entries": 7, "files": 5, "directories": 2, "file_bytes": 10},
+                         "matched": matched,
+                         "unmatched": {"entries": 4, "files": 3, "directories": 1, "file_bytes": 7}},
+            "actual": {"total": {"entries": 7, "files": 5, "directories": 2, "file_bytes": 21},
+                       "matched": matched,
+                       "unmatched": {"entries": 4, "files": 3, "directories": 1, "file_bytes": 18}}})
+        for side in ("expected", "actual"):
+            self.assertEqual(coverage[side]["unmatched"]["file_bytes"],
+                             doc["byte_impact"][f"affected_{side}_file_bytes"])
+
+    def test_match_coverage_empty_and_default_unchanged(self):
+        self.create()
+        result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = json.loads(result.stdout)
+        self.assertNotIn("match_coverage", doc)
+        result = self.run_cli("verify", self.root, self.manifest,
+                              "--match-coverage", "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        coverage = json.loads(result.stdout).pop("match_coverage")
+        zero = dict.fromkeys(("entries", "files", "directories", "file_bytes"), 0)
+        side = dict.fromkeys(("total", "matched", "unmatched"), zero)
+        self.assertEqual(coverage, {"expected": side, "actual": side})
+        result_doc = json.loads(result.stdout)
+        del result_doc["match_coverage"]
+        self.assertEqual(result_doc, doc)
+
+    def test_match_coverage_zero_byte_and_asymmetric_denominators(self):
+        (self.root / "kept").touch()
+        (self.root / "removed").touch()
+        self.create()
+        (self.root / "removed").unlink()
+        p = self.run_cli("verify", self.root, self.manifest,
+                         "--match-coverage", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        coverage = json.loads(p.stdout)["match_coverage"]
+        self.assertEqual(coverage["expected"]["total"]["entries"], 2)
+        self.assertEqual(coverage["expected"]["unmatched"]["files"], 1)
+        self.assertEqual(coverage["actual"]["total"]["entries"], 1)
+        self.assertEqual(coverage["actual"]["unmatched"]["entries"], 0)
+        self.assertEqual(coverage["expected"]["unmatched"]["file_bytes"], 0)
+
+    def test_match_coverage_historical_pinned_summary_privacy(self):
+        (self.root / "Private").mkdir()
+        (self.root / "Private" / "secret").write_bytes(b"old")
+        self.create()
+        candidate = self.base / "after.json"
+        (self.root / "Private" / "secret").write_bytes(b"new!")
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        (self.root / "Private" / "secret").unlink()
+        (self.root / "Private").rmdir()
+        self.root.rmdir()
+        original = (self.manifest.read_bytes(), candidate.read_bytes())
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("compare-manifests", self.manifest, candidate,
+                                 "--match-coverage", "--summary-only", "--byte-impact",
+                                 "--format", fmt,
+                                 "--baseline-sha256", hashlib.sha256(original[0]).hexdigest(),
+                                 "--candidate-sha256", hashlib.sha256(original[1]).hexdigest())
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertNotIn("Private", p.stdout)
+                self.assertNotIn("secret", p.stdout)
+                self.assertNotIn(hashlib.sha256(b"old").hexdigest(), p.stdout)
+                if fmt == "json":
+                    doc = json.loads(p.stdout)
+                    self.assertNotIn("changes", doc)
+                    self.assertEqual(doc["match_coverage"]["expected"]["matched"]["directories"], 1)
+                    self.assertEqual(doc["match_coverage"]["actual"]["unmatched"]["file_bytes"], 4)
+                else:
+                    self.assertIn("match_coverage_expected_matched_directories: 1", p.stdout)
+                    self.assertIn("match_coverage_actual_unmatched_file_bytes: 4", p.stdout)
+        self.assertEqual((self.manifest.read_bytes(), candidate.read_bytes()), original)
+
+    def test_match_coverage_incomplete_has_no_partial_metrics(self):
+        self.create()
+        for argv in (("verify", self.root / "missing", self.manifest),
+                     ("verify", self.root, self.manifest, "--manifest-sha256", "0" * 64),
+                     ("compare-manifests", self.manifest, self.base / "missing.json")):
+            with self.subTest(argv=argv):
+                p = self.run_cli(*argv, "--match-coverage", "--format", "json")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                doc = json.loads(p.stdout)
+                self.assertEqual(doc["status"], "incomplete")
+                self.assertNotIn("match_coverage", doc)
+
+    def test_match_coverage_not_equivalent_names_or_content(self):
+        item = {"kind": "file", "size": 4, "sha256": "a" * 64}
+        before = {"Path": item, "same-size": item}
+        after = {"path": item, "same-size": {**item, "sha256": "b" * 64}}
+        coverage = app.match_coverage(before, after)
+        for side in ("expected", "actual"):
+            self.assertEqual(coverage[side]["matched"]["entries"], 0)
+            self.assertEqual(coverage[side]["unmatched"]["file_bytes"], 8)
+
     def test_inspect_manifest_sha_and_counts_without_tree(self):
         (self.root / "private").mkdir()
         (self.root / "private" / "secret.txt").write_bytes(b"abc")
@@ -984,7 +1106,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.10.0")
+        self.assertEqual(result.stdout.strip(), "0.11.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")
