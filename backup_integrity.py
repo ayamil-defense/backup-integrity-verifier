@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -423,6 +423,36 @@ def match_coverage(expected, actual):
     return report
 
 
+def file_change_profile(expected, actual, changes):
+    """Describe size transitions of changed regular files at identical paths.
+
+    The existing comparison already partitions records into primary categories.
+    Only its changed category is considered. Each changed file contributes to
+    exactly one size-transition bucket; no size-based cause is inferred.
+    """
+    fields = ("files", "expected_file_bytes", "actual_file_bytes")
+    categories = ("same_size", "became_empty", "became_nonempty", "smaller", "larger")
+    groups = {category: dict.fromkeys(fields, 0) for category in categories}
+    for path in changes["changed"]:
+        before, after = expected[path]["size"], actual[path]["size"]
+        if before == after:
+            category = "same_size"
+        elif after == 0:
+            category = "became_empty"
+        elif before == 0:
+            category = "became_nonempty"
+        elif after < before:
+            category = "smaller"
+        else:
+            category = "larger"
+        row = groups[category]
+        row["files"] += 1
+        row["expected_file_bytes"] += before
+        row["actual_file_bytes"] += after
+    return {"changed_files": sum(row["files"] for row in groups.values()),
+            "by_transition": groups}
+
+
 def emit(doc):
     print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=True))
 
@@ -503,6 +533,8 @@ def main(argv=None):
                         help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
     verify.add_argument("--match-coverage", action="store_true",
                         help="report exact-match coverage against both inventory totals")
+    verify.add_argument("--file-change-profile", action="store_true",
+                        help="profile size transitions of changed files at the same paths")
     compare_manifests = sub.add_parser("compare-manifests",
                                        help="compare two trusted manifest files without reading either backup tree")
     compare_manifests.add_argument("baseline", type=Path)
@@ -526,6 +558,8 @@ def main(argv=None):
                                    help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
     compare_manifests.add_argument("--match-coverage", action="store_true",
                                    help="report exact-match coverage from recorded inventories")
+    compare_manifests.add_argument("--file-change-profile", action="store_true",
+                                   help="profile changed file size transitions from recorded inventories")
     inspect = sub.add_parser("inspect-manifest",
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
     inspect.add_argument("manifest", type=Path)
@@ -584,6 +618,7 @@ def main(argv=None):
             summary_only=args.summary_only,
         ) if args.subtree_impact else None
         coverage = match_coverage(before, after) if args.match_coverage else None
+        profile = file_change_profile(before, after, changes) if args.file_change_profile else None
         if portable_hints is not None and args.summary_only:
             del portable_hints["pairs"]
         if hints is not None and args.summary_only:
@@ -603,6 +638,8 @@ def main(argv=None):
                 report["subtree_impact"] = subtree
             if coverage is not None:
                 report["match_coverage"] = coverage
+            if profile is not None:
+                report["file_change_profile"] = profile
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -651,6 +688,11 @@ def main(argv=None):
                     for group, totals in groups.items():
                         for key, value in totals.items():
                             print(f"match_coverage_{side}_{group}_{key}: {value}")
+            if profile is not None:
+                print(f"file_change_profile_changed_files: {profile['changed_files']}")
+                for category, totals in profile["by_transition"].items():
+                    for key, value in totals.items():
+                        print(f"file_change_profile_{category}_{key}: {value}")
         return 0 if clean else 1
     except (OSError, ValueError, RecursionError) as err:
         reason = "filesystem input unavailable or unreadable" if isinstance(err, OSError) else str(err)

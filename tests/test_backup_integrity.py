@@ -36,6 +36,124 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_file_change_profile_live_all_transitions(self):
+        files = {"Same": b"old", "Empty": b"old!", "Filled": b"",
+                 "Shorter": b"12345", "Longer": b"x", "Keep": b"keep",
+                 "Missing": b"lost", "Swap": b"file"}
+        for name, data in files.items():
+            (self.root / name).write_bytes(data)
+        self.create()
+        changed = {"Same": b"new", "Empty": b"", "Filled": b"abc",
+                   "Shorter": b"12", "Longer": b"123456"}
+        for name, data in changed.items():
+            (self.root / name).write_bytes(data)
+        (self.root / "Missing").unlink()
+        (self.root / "Swap").unlink()
+        (self.root / "Swap").mkdir()
+        (self.root / "Unexpected").write_bytes(b"new!")
+        p = self.run_cli("verify", self.root, self.manifest, "--file-change-profile",
+                         "--byte-impact", "--match-coverage", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["counts"], {"missing": 1, "unexpected": 1,
+                                         "changed": 5, "type_changed": 1})
+        profile = doc["file_change_profile"]
+        self.assertEqual(profile["changed_files"], 5)
+        def row(expected, actual):
+            return {"files": 1, "expected_file_bytes": expected, "actual_file_bytes": actual}
+        self.assertEqual(profile["by_transition"], {
+            "same_size": row(3, 3), "became_empty": row(4, 0),
+            "became_nonempty": row(0, 3), "smaller": row(5, 2), "larger": row(1, 6)})
+        for side in ("expected", "actual"):
+            key = f"{side}_file_bytes"
+            self.assertEqual(sum(v[key] for v in profile["by_transition"].values()),
+                             doc["byte_impact"]["by_category"]["changed"][key])
+
+    def test_file_change_profile_clean_and_default(self):
+        (self.root / "file").write_bytes(b"abc")
+        self.create()
+        plain = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        enhanced = self.run_cli("verify", self.root, self.manifest,
+                                "--file-change-profile", "--format", "json")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(enhanced.returncode, 0, enhanced.stderr)
+        result = json.loads(enhanced.stdout)
+        profile = result.pop("file_change_profile")
+        self.assertEqual(result, json.loads(plain.stdout))
+        self.assertEqual(profile["changed_files"], 0)
+        self.assertEqual(set(profile["by_transition"]), {
+            "same_size", "became_empty", "became_nonempty", "smaller", "larger"})
+        self.assertTrue(all(value == 0 for row in profile["by_transition"].values()
+                            for value in row.values()))
+
+    def test_file_change_profile_nonchanged_drift_not_counted(self):
+        (self.root / "old").write_bytes(b"abc")
+        (self.root / "switch").mkdir()
+        self.create()
+        (self.root / "old").rename(self.root / "new")
+        (self.root / "switch").rmdir()
+        (self.root / "switch").touch()
+        p = self.run_cli("verify", self.root, self.manifest, "--content-matches",
+                         "--file-change-profile", "--format", "json")
+        self.assertEqual(p.returncode, 1)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["content_matches"]["unique_pairs"], 1)
+        self.assertEqual(doc["file_change_profile"]["changed_files"], 0)
+        self.assertEqual(doc["counts"], {"missing": 1, "unexpected": 1,
+                                         "changed": 0, "type_changed": 1})
+
+    def test_file_change_profile_historical_pinned_and_private(self):
+        (self.root / "PrivateName").write_bytes(b"secret")
+        self.create()
+        candidate = self.base / "candidate.json"
+        (self.root / "PrivateName").write_bytes(b"")
+        self.assertEqual(self.run_cli("create", self.root, "-o", candidate).returncode, 0)
+        (self.root / "PrivateName").unlink()
+        self.root.rmdir()
+        data = (self.manifest.read_bytes(), candidate.read_bytes())
+        for fmt in ("text", "json"):
+            with self.subTest(fmt=fmt):
+                p = self.run_cli("compare-manifests", self.manifest, candidate,
+                                 "--file-change-profile", "--summary-only",
+                                 "--format", fmt,
+                                 "--baseline-sha256", hashlib.sha256(data[0]).hexdigest(),
+                                 "--candidate-sha256", hashlib.sha256(data[1]).hexdigest())
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertNotIn("PrivateName", p.stdout + p.stderr)
+                self.assertNotIn(hashlib.sha256(b"secret").hexdigest(), p.stdout)
+                if fmt == "text":
+                    self.assertIn("file_change_profile_changed_files: 1", p.stdout)
+                    self.assertIn("file_change_profile_became_empty_expected_file_bytes: 6", p.stdout)
+                else:
+                    doc = json.loads(p.stdout)
+                    self.assertNotIn("changes", doc)
+                    self.assertEqual(doc["file_change_profile"]["by_transition"]["became_empty"],
+                                     {"files": 1, "expected_file_bytes": 6, "actual_file_bytes": 0})
+        self.assertEqual((self.manifest.read_bytes(), candidate.read_bytes()), data)
+
+    def test_file_change_profile_incomplete_has_no_partial_metrics(self):
+        self.create()
+        for argv in (("verify", self.root / "missing", self.manifest),
+                     ("verify", self.root, self.manifest, "--manifest-sha256", "0" * 64),
+                     ("compare-manifests", self.manifest, self.base / "missing.json")):
+            with self.subTest(argv=argv):
+                p = self.run_cli(*argv, "--file-change-profile", "--format", "json")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                doc = json.loads(p.stdout)
+                self.assertEqual(doc["status"], "incomplete")
+                self.assertNotIn("file_change_profile", doc)
+
+    def test_file_change_profile_counts_all_changed_files(self):
+        before = {f"file-{n}": {"kind": "file", "size": n, "sha256": "a" * 64}
+                  for n in range(1, 1001)}
+        after = {path: {"kind": "file", "size": row["size"] * 2, "sha256": "b" * 64}
+                 for path, row in before.items()}
+        profile = app.file_change_profile(before, after, app.compare(before, after))
+        self.assertEqual(profile["changed_files"], 1000)
+        self.assertEqual(profile["by_transition"]["larger"],
+                         {"files": 1000, "expected_file_bytes": 500500,
+                          "actual_file_bytes": 1001000})
+
     def test_match_coverage_live_mixed_types_and_bytes(self):
         folder = self.root / "Folder"
         folder.mkdir()
@@ -1106,7 +1224,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.11.0")
+        self.assertEqual(result.stdout.strip(), "0.12.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

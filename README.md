@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -235,6 +235,35 @@ JSON adds `match_coverage` with `expected` (baseline) and `actual` (candidate) o
 Every group contains `entries`, `files`, `directories` and `file_bytes` (recorded logical regular-file bytes). A file must have the same path, kind, size and SHA-256, including empty files; renamed or case/Unicode-equivalent names are not exact matches. A directory only matches by path and kind; its descendants are assessed individually. For example, if two of three baseline files match but the candidate also contains a new file, the matching file count is two on both sides and the total file count may differ. An empty inventory produces zero counts, not a perfect coverage percentage. Text emits equivalent labeled counts.
 
 This aggregate report adds no paths, digests or file reads. Use `--summary-only` to suppress paths from the ordinary comparison and other optional reports. Totals may still be sensitive. It composes with trusted manifest pins and other optional reports. Historical comparisons only describe recorded inventories, not current files. The feature does not assert recoverability, repair cost, allocated storage, application consistency or directory-tree completeness; the standard exit codes remain authoritative. Incomplete input emits no partial coverage metrics.
+
+## Profile changed file size transitions
+
+A restore may have an exact-path file mismatch because the observed content is a different size, a previously nonempty file is now empty, or the size is unchanged but the recorded digest differs. Add `--file-change-profile` to classify the existing `changed` paths by their recorded sizes:
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --file-change-profile --summary-only --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --file-change-profile --byte-impact
+```
+
+```powershell
+py -3 .\backup_integrity.py verify RESTORE baseline.json --file-change-profile --summary-only --format json
+$LASTEXITCODE
+py -3 .\backup_integrity.py compare-manifests baseline.json candidate.json --file-change-profile --byte-impact
+```
+
+JSON adds `file_change_profile` with `changed_files` (the complete changed-path count) and `by_transition`. Every transition has `files`, `expected_file_bytes` and `actual_file_bytes`:
+
+| Transition | Recorded size relationship |
+|---|---|
+| `same_size` | Same size but different file record (different SHA-256 for validated v1 rows). |
+| `became_empty` | Nonzero baseline size, zero candidate size. |
+| `became_nonempty` | Zero baseline size, nonzero candidate size. |
+| `smaller` | Nonzero candidate size less than the nonzero baseline size. |
+| `larger` | Nonzero candidate size greater than the nonzero baseline size. |
+
+Each changed path contributes exactly once, so the five row counts sum to `changed_files`; byte totals correspond to the existing `byte_impact.by_category.changed` values. Missing paths, unexpected paths, file/directory type transitions and exact matches are excluded. Empty files can be legitimate. A smaller file is not proof of truncation and a larger one is not evidence of an appended payload. This is a recorded size-transition summary, not a finding about cause, safety, recoverability or repair. Text emits equivalent labeled counts.
+
+No new file reads, traversal, names, digests, schema changes, remediation or status changes are introduced. Summary-only mode removes paths from the ordinary difference listing and other optional hints; the profile itself contains only counts and recorded logical bytes. These totals can still be sensitive. Manifest-only results describe historical records; incomplete checks emit no partial profile. A zero changed-file count does not override exit 1 caused by other difference categories.
 
 ## Pin trusted manifest bytes
 

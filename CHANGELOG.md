@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0 · 2026-12-30
+
+- Add opt-in `--file-change-profile` to live and historical comparisons to partition same-path changed files into five mutually exclusive recorded size transitions, with file counts and expected/actual logical bytes.
+- Preserve exact-path categories, default output, manifest schema and exit statuses. No extra reads, path/digest disclosure, inferred causes or partial metrics; compatible with summary-only, trusted pins and byte impact.
+- Add six synthetic tests for complete transition coverage, matching/default behavior, nonchanged drift, pinned historical privacy, incomplete input and full-count scaling.
+
 ## 0.11.0 · 2026-12-29
 
 - Add opt-in `--match-coverage` to both comparison commands, reporting separate expected and actual inventory totals, exact matches and unmatched entries, files, directories and logical file bytes.
