@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -423,6 +423,28 @@ def match_coverage(expected, actual):
     return report
 
 
+def content_coverage(expected, actual):
+    """Multiset overlap of validated file size/digest identities, irrespective of path.
+
+    Duplicate occurrences contribute at most the minimum multiplicity across
+    both inventories. Logical byte totals do not imply recoverability or
+    correct restore paths; no digest or filename is returned.
+    """
+    def occurrence_counts(rows):
+        return Counter((row["size"], row["sha256"])
+                       for row in rows.values() if row["kind"] == "file")
+
+    left, right = occurrence_counts(expected), occurrence_counts(actual)
+    shared = left & right
+    def totals(counter):
+        return {"files": sum(counter.values()),
+                "file_bytes": sum(size * count for (size, _), count in counter.items())}
+    matched = totals(shared)
+    return {"matched": matched, "expected_only": totals(left - shared),
+            "actual_only": totals(right - shared),
+            "expected_total": totals(left), "actual_total": totals(right)}
+
+
 def file_change_profile(expected, actual, changes):
     """Describe size transitions of changed regular files at identical paths.
 
@@ -533,6 +555,8 @@ def main(argv=None):
                         help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
     verify.add_argument("--match-coverage", action="store_true",
                         help="report exact-match coverage against both inventory totals")
+    verify.add_argument("--content-coverage", action="store_true",
+                        help="report path-independent multiset content coverage without names or hashes")
     verify.add_argument("--file-change-profile", action="store_true",
                         help="profile size transitions of changed files at the same paths")
     compare_manifests = sub.add_parser("compare-manifests",
@@ -558,6 +582,8 @@ def main(argv=None):
                                    help="list 1 to 100 ranked groups (default 10); requires --subtree-impact")
     compare_manifests.add_argument("--match-coverage", action="store_true",
                                    help="report exact-match coverage from recorded inventories")
+    compare_manifests.add_argument("--content-coverage", action="store_true",
+                                   help="report recorded path-independent content overlap")
     compare_manifests.add_argument("--file-change-profile", action="store_true",
                                    help="profile changed file size transitions from recorded inventories")
     inspect = sub.add_parser("inspect-manifest",
@@ -618,6 +644,7 @@ def main(argv=None):
             summary_only=args.summary_only,
         ) if args.subtree_impact else None
         coverage = match_coverage(before, after) if args.match_coverage else None
+        content = content_coverage(before, after) if args.content_coverage else None
         profile = file_change_profile(before, after, changes) if args.file_change_profile else None
         if portable_hints is not None and args.summary_only:
             del portable_hints["pairs"]
@@ -638,6 +665,8 @@ def main(argv=None):
                 report["subtree_impact"] = subtree
             if coverage is not None:
                 report["match_coverage"] = coverage
+            if content is not None:
+                report["content_coverage"] = content
             if profile is not None:
                 report["file_change_profile"] = profile
             emit(report)
@@ -688,6 +717,10 @@ def main(argv=None):
                     for group, totals in groups.items():
                         for key, value in totals.items():
                             print(f"match_coverage_{side}_{group}_{key}: {value}")
+            if content is not None:
+                for group, totals in content.items():
+                    for key, value in totals.items():
+                        print(f"content_coverage_{group}_{key}: {value}")
             if profile is not None:
                 print(f"file_change_profile_changed_files: {profile['changed_files']}")
                 for category, totals in profile["by_transition"].items():

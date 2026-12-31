@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Measure path-independent content coverage](#measure-path-independent-content-coverage) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -286,6 +286,17 @@ $LASTEXITCODE
 `inspect-manifest` validates the complete v1 file and emits `status: valid`, `manifest_sha256`, `manifest_bytes`, `entries`, `files`, `directories` and `recorded_file_bytes`. The digest is SHA-256 over the exact file bytes, including whitespace, encoding and final newline. Store it in a separate protected record. A matching `--manifest-sha256` (also supported by `inspect-manifest`) confirms that the bytes match the one independently retained digest; malformed pins or mismatches return **2** with an incomplete result, before backup inventory. Uppercase hexadecimal input is accepted. The default behavior without a pin is unchanged.
 
 > A fingerprint is not a signature, proof of secure origin, or proof that the current backup is healthy. Do not compute the trusted digest from a suspected or changed manifest immediately before the check. Even reformatting equivalent JSON changes its exact-byte fingerprint. Keep the digest and the count-only report internal if they may reveal sensitive information, and keep the independent record protected from the same failure or tampering that affects the backup.
+
+## Measure path-independent content coverage
+
+`--content-coverage` counts overlap of exact recorded file size/SHA-256 pairs regardless of path. Duplicate occurrences are counted as a multiset: if three baseline copies have identical bytes and only one copy exists in the candidate, only one occurrence is matched.
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --content-coverage --summary-only --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --content-coverage --match-coverage
+```
+
+The report contains `matched`, `expected_only`, `actual_only`, `expected_total` and `actual_total`, each with file count and logical file bytes. It uses validated existing records and adds no reads, paths or hashes. Unlike `--match-coverage`, it does not require an exact path. Exact-path differences and exit codes remain authoritative: a misplaced file still means the restore differs; shared content is not proof of recoverability or a valid restore.
 
 ## Scope and limits
 

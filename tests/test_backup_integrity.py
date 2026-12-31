@@ -36,6 +36,57 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_content_coverage_duplicate_multiplicity_and_rename(self):
+        for name, data in {"a": b"same", "b": b"same", "empty": b"", "lost": b"abc"}.items():
+            (self.root / name).write_bytes(data)
+        self.create()
+        (self.root / "a").rename(self.root / "renamed")
+        (self.root / "b").unlink()
+        (self.root / "lost").write_bytes(b"new")
+        p = self.run_cli("verify", self.root, self.manifest, "--content-coverage",
+                         "--summary-only", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        result = json.loads(p.stdout)
+        self.assertEqual(result["content_coverage"], {
+            "matched": {"files": 2, "file_bytes": 4},
+            "expected_only": {"files": 2, "file_bytes": 7},
+            "actual_only": {"files": 1, "file_bytes": 3},
+            "expected_total": {"files": 4, "file_bytes": 11},
+            "actual_total": {"files": 3, "file_bytes": 7}})
+        self.assertNotIn("renamed", p.stdout)
+        self.assertNotIn("sha256", p.stdout)
+
+    def test_content_coverage_saved_manifests_preserves_primary_exit(self):
+        (self.root / "old").write_bytes(b"abcd")
+        self.create()
+        (self.root / "old").rename(self.root / "new")
+        second = self.base / "candidate.json"
+        candidate = self.run_cli("create", self.root, "--output", second)
+        self.assertEqual(candidate.returncode, 0, candidate.stderr)
+        p = self.run_cli("compare-manifests", self.manifest, second,
+                         "--summary-only", "--content-coverage", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual(r["counts"]["missing"], 1)
+        self.assertEqual(r["counts"]["unexpected"], 1)
+        self.assertEqual(r["content_coverage"]["matched"], {"files": 1, "file_bytes": 4})
+        self.assertEqual(r["content_coverage"]["expected_only"]["files"], 0)
+        p = self.run_cli("compare-manifests", self.manifest, second, "--content-coverage")
+        self.assertIn("content_coverage_matched_files: 1", p.stdout)
+
+    def test_content_coverage_default_empty_and_invalid(self):
+        self.create()
+        p = self.run_cli("verify", self.root, self.manifest, "--format", "json")
+        self.assertNotIn("content_coverage", json.loads(p.stdout))
+        p = self.run_cli("verify", self.root, self.manifest, "--content-coverage", "--format", "json")
+        self.assertEqual(p.returncode, 0)
+        self.assertTrue(all(t == {"files": 0, "file_bytes": 0}
+                            for t in json.loads(p.stdout)["content_coverage"].values()))
+        self.manifest.write_text("invalid")
+        p = self.run_cli("verify", self.root, self.manifest, "--content-coverage", "--format", "json")
+        self.assertEqual(p.returncode, 2)
+        self.assertNotIn("content_coverage", json.loads(p.stdout))
+
     def test_file_change_profile_live_all_transitions(self):
         files = {"Same": b"old", "Empty": b"old!", "Filled": b"",
                  "Shorter": b"12345", "Longer": b"x", "Keep": b"keep",
@@ -1224,7 +1275,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.12.0")
+        self.assertEqual(result.stdout.strip(), "0.13.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

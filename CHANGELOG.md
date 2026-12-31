@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.0 · 2026-12-31
+
+- Add opt-in multiset content coverage across different paths with exact duplicate occurrence handling, file/byte counts and no added reads or identifying data.
+- Preserve ordinary exact-path verification, schema and exit statuses. Add three synthetic regression tests for multiplicity, rename, privacy, default and incomplete input.
+
 ## 0.12.0 · 2026-12-30
 
 - Add opt-in `--file-change-profile` to live and historical comparisons to partition same-path changed files into five mutually exclusive recorded size transitions, with file counts and expected/actual logical bytes.
