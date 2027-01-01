@@ -36,6 +36,57 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_directory_coverage_exact_subtrees_both_sides(self):
+        for name in ("affected/nested", "intact", "missing", "typechange", "parent"):
+            (self.root / name).mkdir(parents=True, exist_ok=True)
+        (self.root / "affected/nested/file").write_bytes(b"before")
+        (self.root / "intact/file").write_bytes(b"stable")
+        self.create()
+        (self.root / "affected/nested/file").write_bytes(b"after")
+        (self.root / "missing").rmdir()
+        (self.root / "typechange").rmdir()
+        (self.root / "typechange").write_bytes(b"replacement")
+        (self.root / "parent/unexpected").mkdir()
+        p = self.run_cli("verify", self.root, self.manifest, "--directory-coverage",
+                         "--summary-only", "--format", "json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        report = json.loads(p.stdout)
+        self.assertEqual(report["directory_coverage"], {
+            "expected":{"directories":6,"intact":1,"affected":5},
+            "actual":{"directories":5,"intact":1,"affected":4}})
+        self.assertNotIn("unexpected/", p.stdout)
+        self.assertNotIn("typechange", p.stdout)
+        self.assertNotIn("sha256", p.stdout)
+        self.assertEqual(report["counts"]["changed"],1)
+
+    def test_directory_coverage_saved_manifests_and_no_additional_reads(self):
+        (self.root / "stable").mkdir()
+        self.create()
+        second = self.base / "candidate.json"
+        self.assertEqual(self.run_cli("create", self.root, "--output", second).returncode,0)
+        # Both saved inventories remain usable even after the selected tree changes.
+        (self.root / "stable").rmdir()
+        p = self.run_cli("compare-manifests", self.manifest, second,
+                         "--directory-coverage", "--summary-only", "--format", "json")
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(json.loads(p.stdout)["directory_coverage"], {
+            "expected":{"directories":1,"intact":1,"affected":0},
+            "actual":{"directories":1,"intact":1,"affected":0}})
+        p = self.run_cli("compare-manifests", self.manifest, second, "--directory-coverage")
+        self.assertIn("directory_coverage_expected_intact: 1",p.stdout)
+
+    def test_directory_coverage_empty_root_default_and_incomplete(self):
+        self.create()
+        p = self.run_cli("verify", self.root, self.manifest, "--directory-coverage", "--format", "json")
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(json.loads(p.stdout)["directory_coverage"]["expected"],
+                         {"directories":0,"intact":0,"affected":0})
+        self.assertNotIn("directory_coverage",self.verify()[1])
+        self.manifest.write_text("not-json")
+        p = self.run_cli("verify", self.root, self.manifest, "--directory-coverage", "--format", "json")
+        self.assertEqual(p.returncode,2)
+        self.assertNotIn("directory_coverage",json.loads(p.stdout))
+
     def test_content_coverage_duplicate_multiplicity_and_rename(self):
         for name, data in {"a": b"same", "b": b"same", "empty": b"", "lost": b"abc"}.items():
             (self.root / name).write_bytes(data)
@@ -1275,7 +1326,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.13.0")
+        self.assertEqual(result.stdout.strip(), "0.14.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

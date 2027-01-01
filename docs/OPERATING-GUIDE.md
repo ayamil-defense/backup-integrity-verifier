@@ -110,3 +110,7 @@ A file becoming empty can be intentional, and a changed size cannot identify a c
 
 ### Path-independent content overlap
 Use `--content-coverage` on either comparison command to measure file occurrence overlap irrespective of paths, comparing validated size/digest pairs and respecting duplicate multiplicity. Counts and logical bytes only; no path or digest disclosure in this metric. Use `--summary-only` to suppress standard path listings. Exact-path findings/exit status are unchanged, so overlap alone cannot establish that a restore is complete or usable.
+
+### Whole recorded directory coverage
+
+Use `--directory-coverage` with either comparison command, optionally `--summary-only --format json`. For every recorded directory, intact means that the path and kind match and all recorded descendant entries match exactly in both directions; unexpected descendants make their shared ancestors affected. Missing and type-replaced directories themselves are affected too. This metric has no path or digest output, performs no extra reads, excludes the implicit root and leaves the existing exact-path verdict unchanged. It counts nested directories separately. It cannot certify a usable restore or detect unrecorded information.

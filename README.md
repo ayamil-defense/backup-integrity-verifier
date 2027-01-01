@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Measure path-independent content coverage](#measure-path-independent-content-coverage) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Measure path-independent content coverage](#measure-path-independent-content-coverage) · [Measure whole-directory coverage](#measure-whole-directory-coverage) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -297,6 +297,17 @@ python3 backup_integrity.py compare-manifests baseline.json candidate.json --con
 ```
 
 The report contains `matched`, `expected_only`, `actual_only`, `expected_total` and `actual_total`, each with file count and logical file bytes. It uses validated existing records and adds no reads, paths or hashes. Unlike `--match-coverage`, it does not require an exact path. Exact-path differences and exit codes remain authoritative: a misplaced file still means the restore differs; shared content is not proof of recoverability or a valid restore.
+
+## Measure whole-directory coverage
+
+`--directory-coverage` measures entire recorded directory subtrees whose own exact path/type and all descendants agree between the inventories. It is useful when individual file match rates conceal whether a directory has all its expected contents and no additions. Every missing, unexpected, changed or type-changed path affects the recorded ancestor directories on both sides. A matching empty directory is intact; the implicit root is not a separate directory record.
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --directory-coverage --summary-only --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --directory-coverage
+```
+
+For PowerShell replace `python3` with `py -3`. The opt-in `directory_coverage` section reports expected and actual directory totals, intact and affected counts. Nested directories are distinct units, not disjoint byte totals. Names and digests are not emitted by the metric; use `--summary-only` to suppress routine path differences. No additional reads and no change to existing findings or exit status. These manifest-record counts are not a restore or completeness certification.
 
 ## Scope and limits
 

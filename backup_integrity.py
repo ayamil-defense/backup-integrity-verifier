@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -445,6 +445,34 @@ def content_coverage(expected, actual):
             "expected_total": totals(left), "actual_total": totals(right)}
 
 
+def directory_coverage(expected, actual, changes):
+    """Count whole recorded directory subtrees with exact path and record matches.
+
+    A directory is intact only if both its own record and all descendants agree;
+    any missing, unexpected, changed, or type-changed path affects its ancestors.
+    No filenames, hashes, additional reads, or recoverability claims.
+    """
+    expected_dirs = {path for path, row in expected.items() if row["kind"] == "directory"}
+    actual_dirs = {path for path, row in actual.items() if row["kind"] == "directory"}
+    directories = expected_dirs | actual_dirs
+    affected = set()
+    for paths in changes.values():
+        for path in paths:
+            while path:
+                if path in affected:
+                    # Its ancestors were already marked by an earlier difference.
+                    break
+                if path in directories:
+                    affected.add(path)
+                path = path.rpartition("/")[0]
+    report = {}
+    for label, rows in (("expected", expected_dirs), ("actual", actual_dirs)):
+        impacted = len(rows & affected)
+        report[label] = {"directories": len(rows), "intact": len(rows) - impacted,
+                         "affected": impacted}
+    return report
+
+
 def file_change_profile(expected, actual, changes):
     """Describe size transitions of changed regular files at identical paths.
 
@@ -557,6 +585,8 @@ def main(argv=None):
                         help="report exact-match coverage against both inventory totals")
     verify.add_argument("--content-coverage", action="store_true",
                         help="report path-independent multiset content coverage without names or hashes")
+    verify.add_argument("--directory-coverage", action="store_true",
+                        help="count whole recorded directory subtrees that match exactly")
     verify.add_argument("--file-change-profile", action="store_true",
                         help="profile size transitions of changed files at the same paths")
     compare_manifests = sub.add_parser("compare-manifests",
@@ -584,6 +614,8 @@ def main(argv=None):
                                    help="report exact-match coverage from recorded inventories")
     compare_manifests.add_argument("--content-coverage", action="store_true",
                                    help="report recorded path-independent content overlap")
+    compare_manifests.add_argument("--directory-coverage", action="store_true",
+                                   help="count exact whole-directory coverage from recorded inventories")
     compare_manifests.add_argument("--file-change-profile", action="store_true",
                                    help="profile changed file size transitions from recorded inventories")
     inspect = sub.add_parser("inspect-manifest",
@@ -646,6 +678,7 @@ def main(argv=None):
         coverage = match_coverage(before, after) if args.match_coverage else None
         content = content_coverage(before, after) if args.content_coverage else None
         profile = file_change_profile(before, after, changes) if args.file_change_profile else None
+        directories = directory_coverage(before, after, changes) if args.directory_coverage else None
         if portable_hints is not None and args.summary_only:
             del portable_hints["pairs"]
         if hints is not None and args.summary_only:
@@ -669,6 +702,8 @@ def main(argv=None):
                 report["content_coverage"] = content
             if profile is not None:
                 report["file_change_profile"] = profile
+            if directories is not None:
+                report["directory_coverage"] = directories
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -721,6 +756,10 @@ def main(argv=None):
                 for group, totals in content.items():
                     for key, value in totals.items():
                         print(f"content_coverage_{group}_{key}: {value}")
+            if directories is not None:
+                for side, totals in directories.items():
+                    for key, value in totals.items():
+                        print(f"directory_coverage_{side}_{key}: {value}")
             if profile is not None:
                 print(f"file_change_profile_changed_files: {profile['changed_files']}")
                 for category, totals in profile["by_transition"].items():

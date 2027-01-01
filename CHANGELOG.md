@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.14.0 · 2027-01-01
+- Add opt-in aggregate whole-directory coverage for exact recorded subtrees, with both inventory denominators and no new reads or names/digests emitted. Preserve primary comparison and exit status.
+
 ## 0.13.0 · 2026-12-31
 
 - Add opt-in multiset content coverage across different paths with exact duplicate occurrence handling, file/byte counts and no added reads or identifying data.
