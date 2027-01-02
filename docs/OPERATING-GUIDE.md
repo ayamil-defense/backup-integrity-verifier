@@ -8,7 +8,7 @@ Store the manifest separately from the backup. SHA-256 detects mismatches agains
 
 ## Write a manifest without risking the previous one
 
-1. Choose an existing directory outside the backup tree. Prefer a local filesystem that supports hard links, such as NTFS.
+1. Choose an existing directory outside the backup tree. Explicit URL, UNC/device, drive-relative and parent-component paths are rejected; use a trusted local filesystem. Mapped drives and mount aliases cannot be reliably identified by lexical validation. Prefer a local filesystem that supports hard links, such as NTFS.
 2. Run `create ROOT --output NEW.json`. The program writes a temporary file beside the destination and publishes a complete manifest without overwriting anything. Check exit code **0** before using the file.
 3. Confirm a verification run can read the manifest before marking it as trusted. Keep the previous manifest for comparison.
 4. If an operator explicitly intends to replace an existing baseline, use `--replace` only after collecting and validating the new source. A failed scan or temporary write does not replace the baseline. Do not use this option merely to work around missing hard-link support.
@@ -114,3 +114,14 @@ Use `--content-coverage` on either comparison command to measure file occurrence
 ### Whole recorded directory coverage
 
 Use `--directory-coverage` with either comparison command, optionally `--summary-only --format json`. For every recorded directory, intact means that the path and kind match and all recorded descendant entries match exactly in both directions; unexpected descendants make their shared ancestors affected. Missing and type-replaced directories themselves are affected too. This metric has no path or digest output, performs no extra reads, excludes the implicit root and leaves the existing exact-path verdict unchanged. It counts nested directories separately. It cannot certify a usable restore or detect unrecorded information.
+
+
+### Directory change profile
+
+1. Complete a live restore check or compare two known-good saved manifests using `--directory-change-profile --summary-only --format json`.
+2. Check the ordinary exit code first (0 match, 1 drift, 2 incomplete). If incomplete, resolve the input or stability problem before interpreting any profile.
+3. Compare expected and actual `absent_on_other_side` counts for missing/unexpected recorded directories and `different_kind_at_path` for directories replaced by files.
+4. Treat `descendant_only` as recorded descendant differences, not an absent directory. Check `intact` against the whole-directory coverage metric if enabled. Together the four categories reconcile exactly to each side's directory total.
+5. Use the standard comparison locally to investigate specific paths, then rerun against the same independently protected baseline. Nested directories are separate units, and these counts cannot certify a functional restore.
+
+The profile performs no additional reads, contains no paths/digests and preserves the existing exact-path verdict. See [Classify directory drift](../README.md#classify-directory-drift) for commands and each field definition.

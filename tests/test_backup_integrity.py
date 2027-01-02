@@ -36,6 +36,197 @@ class BackupIntegrity(unittest.TestCase):
         result = self.run_cli("verify", self.root, self.manifest, "--format", "json")
         return result.returncode, json.loads(result.stdout)
 
+    def test_explicit_network_uri_device_and_drive_relative_paths_rejected(self):
+        # Pure lexical checks only: no network filesystem access.
+        rejected = ("//fixture.invalid/share/manifest.json",
+                    r"\\fixture.invalid\share\manifest.json",
+                    r"\\?\C:\fixture.json",
+                    r"\\.\fixture",
+                    "https://fixture.invalid/manifest.json",
+                    "file:///fixture.json",
+                    "https:/fixture.invalid/manifest.json",
+                    "C:fixture.json", "", "fixture\x00.json")
+        for raw in rejected:
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "expected a local ordinary path"):
+                app.local_path(raw)
+        self.assertEqual(app.local_path("fixture.json"), Path("fixture.json"))
+        self.assertEqual(app.local_path(self.root), self.root)
+        if os.name == "nt":
+            for raw in (r"C:\fixture.json:stream", "/fixture.json", r"\fixture.json"):
+                with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "expected a local ordinary path"):
+                    app.local_path(raw)
+
+    def test_invalid_secondary_path_refused_before_any_filesystem_io(self):
+        raw = "//fixture.invalid/share/FIXTURE_CANARY.json"
+        commands = [
+            ["create", str(self.root), "--output", raw],
+            ["verify", str(self.root), raw, "--format", "json", "--directory-change-profile"],
+            ["compare-manifests", str(self.manifest), raw, "--format", "json", "--directory-change-profile"],
+            ["inspect-manifest", raw, "--format", "json"],
+        ]
+        for argv in commands:
+            out, err = io.StringIO(),io.StringIO()
+            with self.subTest(command=argv[0]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                 patch.object(app, "ordinary") as ordinary, patch.object(app, "snapshot") as snap, \
+                 patch.object(app, "read_regular") as read, patch.object(app, "write_manifest") as write:
+                self.assertEqual(app.main(argv),2)
+                ordinary.assert_not_called()
+                snap.assert_not_called()
+                read.assert_not_called()
+                write.assert_not_called()
+            self.assertNotIn("CANARY",out.getvalue()+err.getvalue())
+            if "--format" in argv:
+                self.assertEqual(json.loads(out.getvalue()),{"status":"incomplete","reason":"expected a local ordinary path"})
+            else:
+                self.assertEqual(out.getvalue(),"")
+                self.assertIn("expected a local ordinary path",err.getvalue())
+
+    def test_ordinary_preflight_rejects_even_normalized_uri_path(self):
+        for path in (Path("https://fixture.invalid/test"), Path("file:///fixture/test")):
+            with self.subTest(path=path), patch.object(Path,"lstat") as metadata:
+                with self.assertRaisesRegex(ValueError,"expected a local ordinary path"):
+                    app.ordinary(path)
+                metadata.assert_not_called()
+
+    def test_parent_components_refused_before_other_argument_io(self):
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out),patch.object(app,"ordinary") as ordinary:
+            code=app.main(["compare-manifests",str(self.manifest),
+                           str(self.base/".."/"FIXTURE_CANARY.json"),"--format","json"])
+        self.assertEqual(code,2)
+        ordinary.assert_not_called()
+        self.assertEqual(json.loads(out.getvalue()),{"status":"incomplete","reason":"parent path components are not supported"})
+
+    def test_invalid_cli_diagnostics_and_abbreviation_are_quiet(self):
+        for argv in (["FIXTURE_CANARY"],["create",str(self.root),"--FIXTURE_CANARY"],
+                     ["verify",str(self.root),str(self.manifest),"--format","FIXTURE_CANARY"],
+                     ["verify",str(self.root),str(self.manifest),"--summary"]):
+            with self.subTest(argv=argv),patch.object(app,"ordinary") as ordinary, \
+                 contextlib.redirect_stderr(io.StringIO()) as err,contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as ex:
+                    app.main(argv)
+                self.assertEqual(ex.exception.code,2)
+                ordinary.assert_not_called()
+                self.assertEqual(out.getvalue(),"")
+                self.assertEqual(err.getvalue(),"backup-integrity: invalid arguments; use --help\n")
+
+    def test_directory_change_profile_partition_live_and_reconcile(self):
+        for name in ("intact/nested","lost/deep","swap","same/deep","container"):
+            (self.root/name).mkdir(parents=True)
+        (self.root/"same/deep/file").write_bytes(b"before")
+        (self.root/"swap_in").write_bytes(b"before")
+        self.create()
+        (self.root/"lost/deep").rmdir()
+        (self.root/"lost").rmdir()
+        (self.root/"swap").rmdir()
+        (self.root/"swap").write_bytes(b"after")
+        (self.root/"swap_in").unlink()
+        (self.root/"swap_in/new").mkdir(parents=True)
+        (self.root/"container/new").mkdir()
+        (self.root/"same/deep/file").write_bytes(b"after")
+        p = self.run_cli("verify",self.root,self.manifest,"--directory-change-profile",
+                         "--directory-coverage","--summary-only","--format","json")
+        self.assertEqual(p.returncode,1,p.stderr)
+        result=json.loads(p.stdout)
+        expected={"directories":8,"absent_on_other_side":2,"different_kind_at_path":1,
+                  "descendant_only":3,"intact":2}
+        self.assertEqual(result["directory_change_profile"],{"expected":expected,"actual":expected})
+        for side,profile in result["directory_change_profile"].items():
+            self.assertEqual(profile["directories"],sum(v for k,v in profile.items() if k!="directories"))
+            self.assertEqual(result["directory_coverage"][side]["affected"],profile["directories"]-profile["intact"])
+        for canary in ("swap_in","container/new","same/deep","sha256"):
+            self.assertNotIn(canary,p.stdout)
+        self.assertEqual(result["counts"]["changed"],1)
+        text=self.run_cli("verify",self.root,self.manifest,"--summary-only","--directory-change-profile")
+        self.assertEqual(text.returncode,1,text.stderr)
+        self.assertIn("directory_change_profile_expected_descendant_only: 3",text.stdout)
+        self.assertNotIn("swap_in",text.stdout)
+
+    def test_directory_change_profile_nested_missing_is_not_double_counted(self):
+        dirs = {"kind":"directory"}
+        expected = {"root":dirs,"root/sub":dirs,"root/sub/child":dirs,
+                    "root/sub/child/file":{"kind":"file","size":1,"sha256":"0"*64}}
+        actual = {"root":dirs}
+        changes=app.compare(expected,actual)
+        result=app.directory_change_profile(expected,actual,changes)
+        self.assertEqual(result["expected"],{"directories":3,"absent_on_other_side":2,
+            "different_kind_at_path":0,"descendant_only":1,"intact":0})
+        self.assertEqual(result["actual"],{"directories":1,"absent_on_other_side":0,
+            "different_kind_at_path":0,"descendant_only":1,"intact":0})
+
+    def test_directory_change_profile_historical_pins_no_tree_reads(self):
+        (self.root/"FIXTURE_CANARY").mkdir()
+        self.create()
+        (self.root/"FIXTURE_CANARY"/"file").write_bytes(b"new")
+        candidate=self.base/"candidate.json"
+        self.assertEqual(self.run_cli("create",self.root,"--output",candidate).returncode,0)
+        pin=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        args=["compare-manifests",str(self.manifest),str(candidate),"--summary-only","--format","json",
+              "--directory-change-profile","--baseline-sha256",pin(self.manifest),
+              "--candidate-sha256",pin(candidate)]
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(app,"snapshot") as scanner, \
+             patch.object(app,"read_regular",wraps=app.read_regular) as reader:
+            self.assertEqual(app.main(args),1)
+            scanner.assert_not_called()
+            self.assertEqual(reader.call_count,2)
+        data=json.loads(out.getvalue())
+        for side in ("expected","actual"):
+            self.assertEqual(data["directory_change_profile"][side]["descendant_only"],1)
+        self.assertNotIn("CANARY",out.getvalue())
+        args[-1]="0"*64
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(app.main(args),2)
+        self.assertEqual(json.loads(out.getvalue())["status"],"incomplete")
+        self.assertNotIn("directory_change_profile",json.loads(out.getvalue()))
+
+    def test_directory_change_profile_clean_empty_and_default_unchanged(self):
+        self.create()
+        p=self.run_cli("verify",self.root,self.manifest,"--directory-change-profile","--format","json")
+        self.assertEqual(p.returncode,0,p.stderr)
+        zero={"directories":0,"absent_on_other_side":0,"different_kind_at_path":0,"descendant_only":0,"intact":0}
+        self.assertEqual(json.loads(p.stdout)["directory_change_profile"],{"expected":zero,"actual":zero})
+        self.assertNotIn("directory_change_profile",self.verify()[1])
+        self.manifest.write_text("invalid")
+        p=self.run_cli("verify",self.root,self.manifest,"--directory-change-profile","--format","json")
+        self.assertEqual(p.returncode,2)
+        self.assertNotIn("directory_change_profile",json.loads(p.stdout))
+
+    def test_directory_change_profile_many_dirs_matches_naive_partition(self):
+        dirrow={"kind":"directory"}
+        file_a={"kind":"file","size":1,"sha256":"1"*64}
+        file_b={"kind":"file","size":2,"sha256":"2"*64}
+        expected,actual={},{}
+        for i in range(240):
+            prefix=f"folder{i}/child"
+            root=prefix.partition("/")[0]
+            expected[root]=dirrow
+            expected[prefix]=dirrow
+            expected[prefix+"/file"]=file_a
+            case=i%4
+            if case==1:
+                continue
+            actual[root]=dirrow
+            if case==2:
+                actual[prefix]=file_b
+            else:
+                actual[prefix]=dirrow
+                actual[prefix+"/file"]=file_b if case==3 else file_a
+        changes=app.compare(expected,actual)
+        categories=app.directory_change_profile(expected,actual,changes)
+        changed_paths=[p for rows in changes.values() for p in rows]
+        for side,left,right in (("expected",expected,actual),("actual",actual,expected)):
+            result=dict.fromkeys(("directories","absent_on_other_side","different_kind_at_path","descendant_only","intact"),0)
+            for path,row in left.items():
+                if row["kind"]!="directory":continue
+                result["directories"]+=1
+                if path not in right:result["absent_on_other_side"]+=1
+                elif right[path]["kind"]!="directory":result["different_kind_at_path"]+=1
+                elif any(p.startswith(path+"/") for p in changed_paths):result["descendant_only"]+=1
+                else:result["intact"]+=1
+            self.assertEqual(categories[side],result)
+
     def test_directory_coverage_exact_subtrees_both_sides(self):
         for name in ("affected/nested", "intact", "missing", "typechange", "parent"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
@@ -1326,7 +1517,7 @@ class BackupIntegrity(unittest.TestCase):
     def test_version(self):
         result = self.run_cli("--version")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.strip(), "0.14.0")
+        self.assertEqual(result.stdout.strip(), "0.15.0")
 
     def test_deterministic_digest_and_match(self):
         (self.root / "data.txt").write_bytes(b"abc")

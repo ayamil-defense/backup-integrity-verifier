@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unicodedata
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 SCHEMA = "ayamil.backup-integrity/v1"
 MAX_ENTRIES, MAX_BYTES, MAX_MANIFEST, MAX_DEPTH = 100_000, 16 << 30, 64 << 20, 64
 CHUNK = 1 << 20
@@ -41,10 +41,33 @@ def linked(info):
     )
 
 
-def ordinary(path):
-    path = path.absolute()
-    if ".." in path.parts:
+def local_path(path):
+    """Reject explicitly network/URL/device-style paths before any filesystem I/O.
+
+    Raw CLI spelling is retained until this guard runs, so Path normalization
+    cannot turn a URI or UNC input into an apparently ordinary path.
+    """
+    raw = os.fspath(path)
+    if (not isinstance(raw, str) or not raw or chr(0) in raw
+            or raw.startswith(("//", chr(92))) or "://" in raw):
+        raise ValueError("expected a local ordinary path")
+    candidate = Path(raw)
+    scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw)
+    if scheme and not (os.name == "nt" and len(scheme.group()) == 2
+                       and candidate.drive and candidate.is_absolute()):
+        raise ValueError("expected a local ordinary path")
+    if os.name == "nt":
+        if (candidate.drive and not candidate.is_absolute()
+                or candidate.root and not candidate.drive
+                or ":" in raw[len(candidate.drive):]):
+            raise ValueError("expected a local ordinary path")
+    if ".." in candidate.parts:
         raise ValueError("parent path components are not supported")
+    return candidate
+
+
+def ordinary(path):
+    path = local_path(path).absolute()
     for entry in reversed([path, *path.parents]):
         if linked(entry.lstat()):
             raise ValueError("linked path")
@@ -445,13 +468,8 @@ def content_coverage(expected, actual):
             "expected_total": totals(left), "actual_total": totals(right)}
 
 
-def directory_coverage(expected, actual, changes):
-    """Count whole recorded directory subtrees with exact path and record matches.
-
-    A directory is intact only if both its own record and all descendants agree;
-    any missing, unexpected, changed, or type-changed path affects its ancestors.
-    No filenames, hashes, additional reads, or recoverability claims.
-    """
+def directory_sets_and_affected(expected, actual, changes):
+    """Return both exact directory sets and the union of affected directory paths."""
     expected_dirs = {path for path, row in expected.items() if row["kind"] == "directory"}
     actual_dirs = {path for path, row in actual.items() if row["kind"] == "directory"}
     directories = expected_dirs | actual_dirs
@@ -465,11 +483,51 @@ def directory_coverage(expected, actual, changes):
                 if path in directories:
                     affected.add(path)
                 path = path.rpartition("/")[0]
+    return expected_dirs, actual_dirs, affected
+
+
+def directory_coverage(expected, actual, changes):
+    """Count whole recorded directory subtrees with exact path and record matches.
+
+    A directory is intact only if both its own record and all descendants agree;
+    any missing, unexpected, changed, or type-changed path affects its ancestors.
+    No filenames, hashes, additional reads, or recoverability claims.
+    """
+    expected_dirs, actual_dirs, affected = directory_sets_and_affected(expected, actual, changes)
     report = {}
     for label, rows in (("expected", expected_dirs), ("actual", actual_dirs)):
         impacted = len(rows & affected)
         report[label] = {"directories": len(rows), "intact": len(rows) - impacted,
                          "affected": impacted}
+    return report
+
+
+def directory_change_profile(expected, actual, changes):
+    """Partition each inventory's directories by exact path and descendant drift.
+
+    Each recorded directory on each side contributes once. A missing/type-changed
+    directory is classified at its own path and not counted again as a descendant
+    mismatch; an otherwise matching directory with changed descendants belongs
+    to descendant_only. This does not infer damage causes or recovery feasibility.
+    """
+    expected_dirs, actual_dirs, affected = directory_sets_and_affected(expected, actual, changes)
+    report = {}
+    for label, dirs, other in (("expected", expected_dirs, actual),
+                               ("actual", actual_dirs, expected)):
+        totals = dict.fromkeys(("absent_on_other_side", "different_kind_at_path",
+                                "descendant_only", "intact"), 0)
+        for path in dirs:
+            opposing = other.get(path)
+            if opposing is None:
+                category = "absent_on_other_side"
+            elif opposing["kind"] != "directory":
+                category = "different_kind_at_path"
+            elif path in affected:
+                category = "descendant_only"
+            else:
+                category = "intact"
+            totals[category] += 1
+        report[label] = {"directories": len(dirs), **totals}
     return report
 
 
@@ -508,9 +566,7 @@ def emit(doc):
 
 
 def manifest_destination(root, output, replace):
-    output = output.absolute()
-    if ".." in output.parts:
-        raise ValueError("parent path components are not supported")
+    output = local_path(output).absolute()
     portable(output.name)
     parent = ordinary(output.parent)
     if not parent.is_dir():
@@ -556,16 +612,20 @@ def write_manifest(root, output, data, *, replace=False):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
+    class QuietParser(argparse.ArgumentParser):
+        def error(self, message):
+            # argparse's default diagnostics may echo untrusted argument text.
+            self.exit(2, "backup-integrity: invalid arguments; use --help\n")
+    ap = QuietParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="command", required=True)
-    create = sub.add_parser("create", help="write a manifest to stdout or to a file")
-    create.add_argument("root", type=Path)
-    create.add_argument("-o", "--output", type=Path, help="save a manifest outside the backup tree")
+    create = sub.add_parser("create", allow_abbrev=False, help="write a manifest to stdout or to a file")
+    create.add_argument("root")
+    create.add_argument("-o", "--output", help="save a manifest outside the backup tree")
     create.add_argument("--replace", action="store_true", help="allow overwriting an ordinary output file")
-    verify = sub.add_parser("verify", help="compare a tree with a trusted manifest")
-    verify.add_argument("root", type=Path)
-    verify.add_argument("manifest", type=Path)
+    verify = sub.add_parser("verify", allow_abbrev=False, help="compare a tree with a trusted manifest")
+    verify.add_argument("root")
+    verify.add_argument("manifest")
     verify.add_argument("--format", choices=("json", "text"), default="text")
     verify.add_argument("--manifest-sha256", metavar="HEX",
                         help="require the independently stored SHA-256 of the exact baseline file")
@@ -587,12 +647,14 @@ def main(argv=None):
                         help="report path-independent multiset content coverage without names or hashes")
     verify.add_argument("--directory-coverage", action="store_true",
                         help="count whole recorded directory subtrees that match exactly")
+    verify.add_argument("--directory-change-profile", action="store_true",
+                        help="classify directories by absence, kind change, descendant drift or exact subtree match")
     verify.add_argument("--file-change-profile", action="store_true",
                         help="profile size transitions of changed files at the same paths")
-    compare_manifests = sub.add_parser("compare-manifests",
+    compare_manifests = sub.add_parser("compare-manifests", allow_abbrev=False,
                                        help="compare two trusted manifest files without reading either backup tree")
-    compare_manifests.add_argument("baseline", type=Path)
-    compare_manifests.add_argument("candidate", type=Path)
+    compare_manifests.add_argument("baseline")
+    compare_manifests.add_argument("candidate")
     compare_manifests.add_argument("--format", choices=("json", "text"), default="text")
     compare_manifests.add_argument("--summary-only", action="store_true",
                                    help="report totals without listing backup paths")
@@ -616,16 +678,24 @@ def main(argv=None):
                                    help="report recorded path-independent content overlap")
     compare_manifests.add_argument("--directory-coverage", action="store_true",
                                    help="count exact whole-directory coverage from recorded inventories")
+    compare_manifests.add_argument("--directory-change-profile", action="store_true",
+                                   help="classify recorded directory drift by exact path and descendants")
     compare_manifests.add_argument("--file-change-profile", action="store_true",
                                    help="profile changed file size transitions from recorded inventories")
-    inspect = sub.add_parser("inspect-manifest",
+    inspect = sub.add_parser("inspect-manifest", allow_abbrev=False,
                              help="validate a saved manifest and report its exact-byte SHA-256 and totals")
-    inspect.add_argument("manifest", type=Path)
+    inspect.add_argument("manifest")
     inspect.add_argument("--format", choices=("json", "text"), default="text")
     inspect.add_argument("--manifest-sha256", metavar="HEX",
                          help="require an independently stored manifest SHA-256")
     args = ap.parse_args(argv)
     try:
+        # Validate every explicit path's spelling before accessing any of them,
+        # including output/baseline paths that would otherwise be opened later.
+        for field in ("root", "output", "manifest", "baseline", "candidate"):
+            value = getattr(args, field, None)
+            if value is not None:
+                setattr(args, field, local_path(value))
         if args.command == "create":
             root = ordinary(args.root)
             if args.replace and args.output is None:
@@ -679,6 +749,8 @@ def main(argv=None):
         content = content_coverage(before, after) if args.content_coverage else None
         profile = file_change_profile(before, after, changes) if args.file_change_profile else None
         directories = directory_coverage(before, after, changes) if args.directory_coverage else None
+        directory_profile = directory_change_profile(
+            before, after, changes) if args.directory_change_profile else None
         if portable_hints is not None and args.summary_only:
             del portable_hints["pairs"]
         if hints is not None and args.summary_only:
@@ -704,6 +776,8 @@ def main(argv=None):
                 report["file_change_profile"] = profile
             if directories is not None:
                 report["directory_coverage"] = directories
+            if directory_profile is not None:
+                report["directory_change_profile"] = directory_profile
             emit(report)
         else:
             print("MATCH" if clean else "DIFFERENT")
@@ -760,6 +834,10 @@ def main(argv=None):
                 for side, totals in directories.items():
                     for key, value in totals.items():
                         print(f"directory_coverage_{side}_{key}: {value}")
+            if directory_profile is not None:
+                for side, totals in directory_profile.items():
+                    for key, value in totals.items():
+                        print(f"directory_change_profile_{side}_{key}: {value}")
             if profile is not None:
                 print(f"file_change_profile_changed_files: {profile['changed_files']}")
                 for category, totals in profile["by_transition"].items():

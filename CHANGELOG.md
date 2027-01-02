@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0 · 2027-01-02
+
+- Refuse explicit network/URI-style, device, drive-relative and parent-component input/output paths before filesystem access; reject Windows alternate-stream syntax and suppress raw argument echo on invalid CLI syntax. Clarify the local-only lexical guard's limitations with mapped or mounted storage.
+- Add opt-in directory change profiles for live and historical comparisons that partition each side's recorded directories by absent path, different kind, descendant-only drift and intact subtree, without further reads or path/digest disclosures.
+- Preserve v1 manifest schema, default report shape, exact-path findings and exit status. Add ten synthetic regression tests for early path refusal, privacy, completeness, partition reconciliation and scaling.
+
 ## 0.14.0 · 2027-01-01
 - Add opt-in aggregate whole-directory coverage for exact recorded subtrees, with both inventory denominators and no new reads or names/digests emitted. Preserve primary comparison and exit status.
 

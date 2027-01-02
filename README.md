@@ -6,7 +6,7 @@
 ![Runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-none-17191F)
 ![Operation](https://img.shields.io/badge/operation-local%20%26%20offline-0F3CB0)
 
-[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Measure path-independent content coverage](#measure-path-independent-content-coverage) · [Measure whole-directory coverage](#measure-whole-directory-coverage) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
+[Quick start](#quick-start) · [Safe manifest output](#safe-manifest-output) · [Reports and exit codes](#reports-and-exit-codes) · [Compare saved manifests](#compare-saved-manifests) · [Pin trusted manifest bytes](#pin-trusted-manifest-bytes) · [Locate identical content](#locate-identical-content) · [Diagnose path spelling drift](#diagnose-path-spelling-drift) · [Measure byte impact](#measure-byte-impact) · [Prioritize affected path groups](#prioritize-affected-path-groups) · [Measure exact-match coverage](#measure-exact-match-coverage) · [Profile changed file size transitions](#profile-changed-file-size-transitions) · [Measure path-independent content coverage](#measure-path-independent-content-coverage) · [Measure whole-directory coverage](#measure-whole-directory-coverage) · [Classify directory drift](#classify-directory-drift) · [Scope and limits](#scope-and-limits) · [Operating guide](docs/OPERATING-GUIDE.md) · [Tests](#run-the-tests)
 
 ## What it checks
 
@@ -309,9 +309,31 @@ python3 backup_integrity.py compare-manifests baseline.json candidate.json --dir
 
 For PowerShell replace `python3` with `py -3`. The opt-in `directory_coverage` section reports expected and actual directory totals, intact and affected counts. Nested directories are distinct units, not disjoint byte totals. Names and digests are not emitted by the metric; use `--summary-only` to suppress routine path differences. No additional reads and no change to existing findings or exit status. These manifest-record counts are not a restore or completeness certification.
 
+## Classify directory drift
+
+Use `--directory-change-profile` when directory coverage identifies affected records but you need to distinguish missing directories, changed entry kinds and differences confined to descendants.
+
+```sh
+python3 backup_integrity.py verify RESTORE baseline.json --summary-only --directory-change-profile --format json
+python3 backup_integrity.py compare-manifests baseline.json candidate.json --directory-change-profile
+```
+
+The opt-in `directory_change_profile` has separate expected and actual partitions:
+
+| Field | Meaning |
+| --- | --- |
+| directories | All recorded directories on this side (excluding the implicit root). |
+| absent_on_other_side | This exact directory path has no record on the opposite side. |
+| different_kind_at_path | The exact path exists on the opposite side but is a regular file. |
+| descendant_only | The directory itself exists on both sides, but some recorded descendant differs. |
+| intact | The directory and its entire recorded subtree agree. |
+
+The last four fields partition each side without overlap; their sum equals its directory total. Nested directories remain separate units. With `--directory-coverage`, affected equals the first three classification counts and intact is identical. This metric uses the completed exact-path comparison, does not make additional reads or disclose paths/digests, and leaves all primary findings and exit codes unchanged. Pair with `--summary-only` to hide ordinary path differences too. Incomplete checks produce no partial profile. The counts describe recorded changes, not the cause of drift or application-level restore health.
+
 ## Scope and limits
 
 - Use only backups you own or are authorized to verify. Quiet the backup or restore first. After hashing and enumerating entries, the verifier rechecks the observed path metadata (type, link status, identity, size and timestamps) before it publishes a manifest or compares results. Earlier files or directories changed while later entries are read can therefore make the check incomplete (exit 2), without emitting a partial diff or replacing a previous manifest. This bounded pass does not rehash file contents, create an atomic snapshot, or defend against hostile writers or changes occurring after an entry's final check. Quiet the tree and use a filesystem snapshot when consistency is critical.
+- All explicit command-line paths are validated before any filesystem reads: URL/URI-style paths, UNC or device-style paths, drive-relative paths and parent components are refused (as is Windows alternate-stream syntax). This lexical guard does not recognize mapped drives or mounted network shares; use only trusted local storage. Invalid command-line arguments are reported without echoing supplied paths.
 - Linked and special entries are rejected, including symlinks, regular-file hard links, observed Windows reparse points, and different-device entries. This does not detect every same-device mount alias.
 - Limits: 100,000 entries, 16 GiB total regular-file bytes, 64 MiB of manifest JSON and 64 path components. Names that collide under case folding or Unicode normalization are rejected.
 - An attacker that can replace both the backup and its manifest can hide changes. A manifest is not a signature. Retain it independently and protect it from modification. File paths in reports can still be sensitive.
